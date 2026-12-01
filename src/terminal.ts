@@ -142,3 +142,23 @@ export function status(online: boolean, text: string, hint?: string): void {
 export function lines(text: string): void {
   print(text.split('\n').map(line => `  ${line}`));
 }
+
+/**
+ * A biblioteca de criptografia do WhatsApp (libsignal, usada pelo Baileys) escreve direto no console quando renova
+ * uma sessão ("Closing session: ..."), despejando os dados da sessão, com chaves privadas. Não é erro: cala essas
+ * mensagens (com DEBUG, fica uma linha curta, sem os dados). O resto do console segue igual.
+ */
+const SIGNAL_NOISE = /^(Closing session|Opening session|Removing old closed session|Session already (closed|open)|Closing open session in favor|Migrating session|Decrypted message with closed session)/;
+
+export function quietSignalLogs(debug: boolean): void {
+  for (const level of ['log', 'info', 'warn'] as const) {
+    const original = console[level].bind(console);
+    console[level] = (...args: unknown[]) => {
+      if (typeof args[0] === 'string' && SIGNAL_NOISE.test(args[0])) {
+        if (debug) log.debug(`criptografia: ${args[0].replace(/:$/, '').toLowerCase()}`);
+        return;
+      }
+      original(...args);
+    };
+  }
+}

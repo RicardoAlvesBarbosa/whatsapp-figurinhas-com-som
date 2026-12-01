@@ -80,11 +80,12 @@ atualizar à mão uma vez (baixar o ZIP de novo mantendo `sessao/` e `.env`, ou 
 | `!video` | `!vídeo`, `!mp4`, `!v` | **Respondendo a uma figurinha**: vira MP4 (com o som se for figurinha com som; animada sem som vira GIF; de imagem, vídeo parado de 5 s). `preto` muda o fundo |
 | `!foto` | `!img`, `!imagem`, `!toimg` | Respondendo a uma figurinha: vira foto JPEG (primeiro quadro). `preto` muda o fundo |
 | `!roubar` | `!renomear`, `!take`, `!rename`, `!steal` | Respondendo a uma figurinha: `!roubar Pacote \| Autor` devolve a mesma figurinha com outro nome (mantém emojis e som). Sem figurinha citada ou sem nome, responde `STEAL_HELP` explicando como se faz (`parseStealArgs` em `src/commands.ts`, `handleSteal` em `src/bot.ts`) |
-| `!ajuda` | `!help`, `!comandos` | Lista os comandos (para quem cuida do bot, inclui o `!atualizar`) |
+| `!ajuda` | `!menu`, `!help`, `!comandos` | Menu curto (`helpText` em `src/commands.ts`): uma linha a mais para adms (`!painel`) e para o dono (`!dono`). Tópicos: `!ajuda link/trecho/video/limites/roubar/painel/dono`. Comando quase certo (`!fgi`) recebe "Quis dizer !fig?" (`suggestCommand`) |
+| `!dono` | `!owner` | **Só dono**: painel numa enquete (`sendOwnerHub`) com conexão, fila, grupos, privado e atalhos |
 | `!atualizar` | `!update` | **Só dono** (número do bot ou `ADMIN_NUMBERS`): atualiza agora; `off`/`on` desliga/liga a automática |
 | `!erros` | `!erro`, `!logs` | **Só dono**: últimos erros; `!erros <ref>` mostra o detalhe técnico de um |
-| `!liberar` / `!bloquear` | `!permitir` / `!silenciar` | **Só dono**, dentro do grupo: responder ou ficar calado nele (`ChatFilter` em `src/chat-filter.ts`, `handleChatCommand` em `src/bot.ts`) |
-| `!grupos` / `!privado` | | **Só dono**: `!grupos` lista onde responde; `todos`/`nenhum` recomeça; `!privado off`/`on` conversas privadas |
+| `!painel`, `!silenciar`, `!ativar`, `!soadm`, `!auto`, `!pacote` | `!config`; `!bloquear`/`!mutar`; `!liberar`/`!desmutar`; `!autofig`; `!nomepacote` | **Adms do grupo** (dentro dele; `isGroupAdmin` confere a lista de adms, o bot não precisa ser adm) e o dono (também do privado: `!auto 3 on`). `handleGroupAdminCommand` em `src/bot.ts` |
+| `!entrar`, `!grupos`, `!sair`, `!privado` | `!join`, `!leave` | **Só dono**: entrar por link (`groupAcceptInvite`), lista numerada de todos os grupos (`groupFetchAllParticipating`; os números valem para a última lista), sair (pede `sim`), `!grupos novos silenciados`, `!privado off`. `handleOwnerGroupCommand` |
 
 - Funciona mandando a mídia **com a legenda** ou **respondendo** a uma mídia/link com o comando.
 - `inteiro` depois do comando (`!som inteiro`) mantém a imagem toda com bordas transparentes; o padrão corta o centro.
@@ -111,7 +112,7 @@ atualizar à mão uma vez (baixar o ZIP de novo mantendo `sessao/` e `.env`, ou 
 | "Quero que responda o que chegou com ele desligado há mais tempo" | `MAX_MESSAGE_AGE_MINUTES=600` |
 | "Quero que ligue junto com o Windows" | Dois cliques em `LIGAR-COM-O-WINDOWS.bat` (de novo desfaz) |
 | "Não quero que ele se atualize sozinho" | `AUTO_UPDATE=false` (ou digitar `atualizar off` na janela do bot) |
-| "Só quero o bot em alguns grupos" / "Uso no meu número e ele responde em tudo" | `!liberar` dentro de cada grupo (grava `ALLOWED_GROUPS`) e `!privado off` (`PRIVATE_CHATS=false`). `!bloquear` cala um grupo; `!grupos` mostra a situação |
+| "Só quero o bot em alguns grupos" / "Uso no meu número e ele responde em tudo" | Pelo WhatsApp, no privado do bot: `!grupos novos silenciados`, `!silenciar todos`, `!ativar <n>` nos certos e `!privado off`. Por grupo, os adms usam `!silenciar`, `!soadm on`, `!auto on` |
 | "Quero usar o !atualizar do meu número" | `ADMIN_NUMBERS=5511999998888` (mesmo formato do `ALLOWED_NUMBERS`) |
 
 Depois de mudar o `.env`, é preciso **parar (`Ctrl + C`) e rodar `npm start` de novo**.
@@ -137,7 +138,8 @@ Vazio em `ALLOWED_NUMBERS` = **qualquer pessoa** pode usar. O próprio número d
 | `src/pending.ts` | Pedidos salvos em `dados/pedidos.json` para retomar depois de queda/atualização (abandona após 2 quedas: `TRAVOU`) |
 | `scripts/ligar-com-windows.ps1` + `LIGAR-COM-O-WINDOWS.bat` | Atalho na pasta Inicializar do Windows (alterna ligado/desligado) |
 | `src/qr-page.ts` | Página local com o QR |
-| `src/chat-filter.ts` | ONDE o bot responde (`ALLOWED_NUMBERS` é QUEM): modo "todos" (menos `BLOCKED_GROUPS`) ou "lista" (`ALLOWED_GROUPS`, `nenhum` = nenhum), e `PRIVATE_CHATS`. `allow`/`block` mudam o modo como a pessoa espera; `envValues` é o que se grava no `.env`. Dono é sempre atendido (em `onMessage`) |
+| `src/group-settings.ts` | ONDE e COMO o bot responde (`ALLOWED_NUMBERS` é QUEM): estado de cada grupo (ativo/silenciado), só adms, auto-figurinha e pacote, em `dados/grupos.json`; `NEW_GROUPS` e `PRIVATE_CHATS` no `.env`. Na 1ª vez, `adopt` deixa ativos os grupos em que o bot já está. Quem decide calar é `silenceReason` em `src/bot.ts`; o dono é sempre atendido. Pausa por flood: `FloodGuard` em `src/limits.ts` |
+| `src/poll-menu.ts` | Enquetes como botões: o WhatsApp não aceita mais botões de conta comum. `PollMenus.register` guarda a chave secreta de cada enquete (gerada pelo bot), `readVote` decifra o voto com `decryptPollVote` tentando os ids (número e @lid) do bot e de quem votou. Enquete vale 10 min; "tirar o voto" é ignorado; depois de cada ação o bot manda o painel de novo. Toda enquete precisa de 2+ opções (com 1 o WhatsApp não entrega e não avisa). Votos chegam em `messages.upsert` como `pollUpdateMessage` e vão para `handlePollVote` em `src/bot.ts`. O `!painel` dado num grupo vai para o PRIVADO de quem pediu (`sendPanelPrivately`; 1 a cada 30 s por pessoa; se falhar, vai no grupo), e o voto confere adm no grupo do painel (`isGroupAdminIn`). Um painel vivo por conversa e tipo: `livePanels` apaga o anterior |
 | `src/wa-version.ts` | Versão do WhatsApp Web informada ao conectar: pergunta a atual a web.whatsapp.com (`whatsAppVersion`, guarda 6 h); se falhar, usa `FALLBACK_WA_VERSION` (**atualize a cada lançamento**). Versão velha dá erro 405 |
 | `src/updater.ts` | Atualização automática: `checkForUpdate()` (git ou pacote do GitHub), `installTarball`, `saveEnvSetting`. Nunca toca `.env`, `sessao/`, `saida/`, `node_modules/` |
 | `scripts/iniciar-bot.mjs` | O que o `npm start` roda: abre `src/bot.ts` e o reabre quando ele sai com 75 (atualizou) ou 76 (atualizou e precisa de `npm ci`). JS puro, só módulos do Node |

@@ -4,7 +4,13 @@ import { findLink, type FoundLink } from './link-download.js';
 import { stickerAudio } from './sound-sticker.js';
 
 export type Command = 'som' | 'figurinha' | 'video' | 'foto' | 'roubar' | 'ajuda' | 'atualizar' | 'erros'
-  | 'liberar' | 'bloquear' | 'grupos' | 'privado';
+  | GroupOwnerCommand | GroupAdminCommand;
+/** Só quem cuida do bot: entrar e sair de grupos, ver todos, conversas privadas. */
+export type GroupOwnerCommand = 'entrar' | 'sair' | 'grupos' | 'privado' | 'dono';
+/** Adms do grupo (dentro dele) e quem cuida do bot (também do privado, pelo número da lista). */
+export type GroupAdminCommand = 'painel' | 'silenciar' | 'ativar' | 'soadm' | 'auto' | 'pacote';
+export const GROUP_OWNER_COMMANDS: readonly Command[] = ['entrar', 'sair', 'grupos', 'privado', 'dono'];
+export const GROUP_ADMIN_COMMANDS: readonly Command[] = ['painel', 'silenciar', 'ativar', 'soadm', 'auto', 'pacote'];
 /** Comandos que fazem figurinha ou mexem numa (passam pela fila). */
 export type MediaCommand = 'som' | 'figurinha' | 'video' | 'foto' | 'roubar';
 
@@ -14,13 +20,20 @@ const ALIASES: Record<string, Command> = {
   '!video': 'video', '!vídeo': 'video', '!mp4': 'video', '!v': 'video',
   '!foto': 'foto', '!img': 'foto', '!imagem': 'foto', '!toimg': 'foto',
   '!roubar': 'roubar', '!renomear': 'roubar', '!take': 'roubar', '!rename': 'roubar', '!steal': 'roubar',
-  '!ajuda': 'ajuda', '!help': 'ajuda', '!comandos': 'ajuda',
+  '!ajuda': 'ajuda', '!help': 'ajuda', '!comandos': 'ajuda', '!menu': 'ajuda',
+  '!dono': 'dono', '!owner': 'dono',
   '!atualizar': 'atualizar', '!update': 'atualizar',
   '!erros': 'erros', '!erro': 'erros', '!logs': 'erros',
-  '!liberar': 'liberar', '!permitir': 'liberar',
-  '!bloquear': 'bloquear', '!silenciar': 'bloquear',
+  '!entrar': 'entrar', '!join': 'entrar',
+  '!sair': 'sair', '!leave': 'sair',
   '!grupos': 'grupos',
   '!privado': 'privado',
+  '!painel': 'painel', '!config': 'painel', '!configuracoes': 'painel', '!configurações': 'painel',
+  '!silenciar': 'silenciar', '!bloquear': 'silenciar', '!mutar': 'silenciar', '!desligar': 'silenciar',
+  '!ativar': 'ativar', '!liberar': 'ativar', '!desmutar': 'ativar', '!ligar': 'ativar',
+  '!soadm': 'soadm', '!soadms': 'soadm', '!onlyadmins': 'soadm',
+  '!auto': 'auto', '!autofig': 'auto', '!autofigurinha': 'auto',
+  '!pacote': 'pacote', '!nomepacote': 'pacote',
 };
 
 /**
@@ -29,59 +42,102 @@ const ALIASES: Record<string, Command> = {
  */
 export const HELP_TEXT = [
   '🔊 *FIGURINHAS COM SOM*',
-  '_Transformo vídeos em figurinhas que tocam o áudio._',
   '',
-  '*COMO USAR*',
-  '🎬 Vídeo ou GIF com a legenda `!som`',
-  '      → figurinha animada *com som* (o vídeo inteiro, até 30 s)',
-  '🖼️ Foto, vídeo ou GIF com a legenda `!fig`',
-  '      → figurinha comum, sem som',
-  '↩️ Já mandou? Responda à mídia com o comando.',
+  '🎬 `!som` → vídeo ou GIF vira figurinha *com som*',
+  '🖼️ `!fig` → foto, vídeo ou GIF vira figurinha',
+  '🔁 `!video` · `!foto` → figurinha vira vídeo ou foto',
+  '✏️ `!roubar Nome` → muda o nome de uma figurinha',
+  '_Mande com a legenda, ou responda à mídia com o comando._',
   '',
-  '*DIRETO DO LINK* 🔗',
-  '`!som https://youtu.be/...`',
-  '_Funciona com YouTube, TikTok e Instagram._',
-  '',
-  '*ESCOLHA O TRECHO* ✂️',
-  '`!som 0:42` → começa em 0:42',
-  '`!som 0:42-1:05` → só esse pedaço (até 30 s com som)',
-  '_Vale para vídeo e link. De link, sem dizer o fim, saem 10 s. Link do YouTube com ?t= já começa no ponto certo._',
-  '',
-  '*FIGURINHA → VÍDEO OU FOTO* 🔁',
-  'Responda a uma figurinha com:',
-  '`!video` → vídeo (com o som, se for figurinha com som)',
-  '`!foto` → foto',
-  '_Fundo branco; para preto, use_ `!video preto` _ou_ `!foto preto`.',
-  '',
-  '*RENOMEAR FIGURINHA* ✏️',
-  'Responda a uma figurinha com:',
-  '`!roubar Nome do pacote | Seu nome`',
-  '_A figurinha volta igual (com o som, se tiver), com o seu nome._',
-  '',
-  '*IMAGEM INTEIRA* 🔲',
-  '`!som inteiro` ou `!fig inteiro` → não corta as bordas',
-  '',
-  '*LIMITES*',
-  '⏱️ com som até 30 s · sem som até 10 s · 📦 arquivo até 16 MB',
-  '',
-  '*O QUE AS REAÇÕES QUEREM DIZER*',
-  '🕒 na fila · ⏳ fazendo · 🔊 com som · ✅ pronta · ❌ deu erro',
+  '📖 *Mais:* `!ajuda link` · `!ajuda trecho` · `!ajuda limites`',
 ].join('\n');
+
+/** Linha a mais no menu para os adms do grupo. */
+export const GROUP_ADMIN_MENU_LINE = '👑 *Adm do grupo:* `!painel` configura o bot aqui';
+/** Linha a mais no menu para quem cuida do bot. */
+export const OWNER_MENU_LINE = '🛠️ *Dono:* `!dono` (painel) · `!ajuda dono` (todos os comandos)';
 
 /** Parte da ajuda que só aparece para quem cuida do bot (o próprio número do bot e o `ADMIN_NUMBERS`). */
 export const ADMIN_HELP_TEXT = [
-  '🛠️ *SÓ PARA QUEM CUIDA DO BOT*',
-  '`!atualizar` → procura e instala a versão nova',
-  '`!atualizar off` / `!atualizar on` → desliga ou liga a atualização automática',
-  '`!erros` → últimos erros',
-  '`!erros a1b2c3` → detalhes de um erro _(a ref vem na resposta de erro)_',
+  '🛠️ *COMANDOS DO DONO*',
+  '`!dono` → painel: como o bot está, com atalhos',
+  '`!atualizar` → procura e instala a versão nova · `!atualizar off`/`on` → automática',
+  '`!erros` → últimos erros · `!erros a1b2c3` → detalhes de um',
   '',
-  '*ONDE O BOT RESPONDE*',
-  '`!liberar` → _(dentro do grupo)_ responder neste grupo',
-  '`!bloquear` → _(dentro do grupo)_ não responder mais aqui',
-  '`!grupos` → ver onde respondo · `!grupos todos` → todos os grupos',
-  '`!privado off` / `!privado on` → conversas privadas',
+  '*GRUPOS* 👥',
+  '`!entrar https://chat.whatsapp.com/...` → entro no grupo',
+  '`!grupos` → todos os grupos em que estou, com atalhos',
+  '`!painel 3` · `!silenciar 3` · `!ativar 3` · `!sair 3` → o grupo 3 da lista',
+  '`!silenciar todos` / `!ativar todos`',
+  '`!grupos novos silenciados` / `ativos` → como começam os grupos novos',
+  '`!privado off` / `on` → conversas privadas',
 ].join('\n');
+
+/** Comandos de texto dos adms do grupo (o !painel faz o mesmo tocando nas opções). */
+export const GROUP_ADMIN_HELP_TEXT = [
+  '👑 *PARA OS ADMS DO GRUPO*',
+  '`!painel` → painel do grupo: toque nas opções da enquete',
+  '`!silenciar` / `!ativar` → calo ou volto a responder aqui',
+  '`!soadm on` / `off` → só os adms usam o bot aqui',
+  '`!auto on` / `off` → toda foto, GIF ou vídeo curto vira figurinha',
+  '`!pacote Nome | Autor` → nome das figurinhas feitas aqui · `!pacote padrão` volta ao normal',
+].join('\n');
+
+/** Tópicos do "!ajuda <tópico>": os detalhes que não cabem no menu curto. */
+const HELP_TOPICS: Record<string, string> = {
+  link: [
+    '🔗 *DIRETO DO LINK*',
+    '`!som https://youtu.be/...` → figurinha com som',
+    '`!fig https://www.tiktok.com/...` → figurinha comum',
+    '_Funciona com YouTube, TikTok e Instagram. Também dá para responder a uma mensagem com o link._',
+    '_De link, sem dizer o fim do trecho, saem 10 s. Link do YouTube com ?t= já começa no ponto certo._',
+  ].join('\n'),
+  trecho: [
+    '✂️ *ESCOLHA O TRECHO*',
+    '`!som 0:42` → começa em 0:42',
+    '`!som 0:42-1:05` → só esse pedaço (até 30 s com som, 10 s sem som)',
+    '_Vale para vídeo enviado e para link. Formatos: 42 · 42s · 0:42 · 1:02:03._',
+    '',
+    '🔲 *IMAGEM INTEIRA*',
+    '`!som inteiro` ou `!fig inteiro` → não corta as bordas',
+  ].join('\n'),
+  video: [
+    '🔁 *FIGURINHA → VÍDEO OU FOTO*',
+    'Responda a uma figurinha com:',
+    '`!video` → vídeo (com o som, se for figurinha com som)',
+    '`!foto` → foto',
+    '_Fundo branco; para preto, use_ `!video preto` _ou_ `!foto preto`.',
+  ].join('\n'),
+  limites: [
+    '📏 *LIMITES*',
+    '⏱️ com som até 30 s · sem som até 10 s · 📦 arquivo até 16 MB',
+    '',
+    '*O QUE AS REAÇÕES QUEREM DIZER*',
+    '🕒 na fila · ⏳ fazendo · 🔊 com som · ✅ pronta · ❌ deu erro',
+  ].join('\n'),
+  painel: GROUP_ADMIN_HELP_TEXT,
+  dono: ADMIN_HELP_TEXT,
+};
+const TOPIC_ALIASES: Record<string, string> = {
+  links: 'link', youtube: 'link', tiktok: 'link', instagram: 'link',
+  tempo: 'trecho', corte: 'trecho', inteiro: 'trecho',
+  vídeo: 'video', foto: 'video', mp4: 'video',
+  limite: 'limites', reações: 'limites', reacoes: 'limites',
+  adm: 'painel', adms: 'painel', grupo: 'painel', grupos: 'painel',
+  roubar: 'roubar', renomear: 'roubar',
+};
+
+/**
+ * Texto do "!ajuda": sem tópico, o menu curto (com a linha do !painel para adms e a do !dono para o dono);
+ * com tópico ("!ajuda trecho"), os detalhes dele. "!ajuda dono" só para o dono.
+ */
+export function helpText(text: string, who: { owner: boolean; groupAdmin: boolean }): string {
+  const asked = commandArgument(text)?.toLowerCase();
+  const topic = asked ? TOPIC_ALIASES[asked] ?? asked : undefined;
+  if (topic === 'roubar') return STEAL_HELP;
+  if (topic && HELP_TOPICS[topic] && (topic !== 'dono' || who.owner)) return HELP_TOPICS[topic]!;
+  return [HELP_TEXT, who.groupAdmin || who.owner ? GROUP_ADMIN_MENU_LINE : '', who.owner ? OWNER_MENU_LINE : ''].filter(Boolean).join('\n');
+}
 
 /** Explicação do !roubar, para quando usarem errado (sem responder a uma figurinha, ou sem o nome). */
 export const STEAL_HELP = [
@@ -228,6 +284,33 @@ export function parseCommand(text: string): Command | undefined {
   return ALIASES[first];
 }
 
+/** Quantas letras trocar para ir de `a` a `b` (distância de edição, com troca de letras vizinhas contando 1). */
+function editDistance(a: string, b: string): number {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => (i ? (j ? 0 : i) : j)));
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i]![j] = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i]![j] = Math.min(d[i]![j]!, d[i - 2]![j - 2]! + 1);
+    }
+  }
+  return d[a.length]![b.length]!;
+}
+
+/** Comandos que valem a sugestão "Quis dizer ...?" (os nomes principais, não os apelidos). */
+const SUGGESTABLE = ['!som', '!fig', '!video', '!foto', '!roubar', '!ajuda', '!menu', '!painel', '!grupos', '!entrar', '!silenciar', '!ativar', '!pacote', '!auto', '!soadm', '!dono'];
+
+/**
+ * "!fgi" → "!fig": comando digitado quase certo (uma letra a mais, a menos, trocada ou fora de ordem).
+ * Só para palavras de 3+ letras e bem parecidas, para não responder a comandos de outros bots do grupo.
+ */
+export function suggestCommand(text: string): string | undefined {
+  const first = text.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
+  if (!/^![a-zà-ú]{2,15}$/.test(first) || ALIASES[first]) return undefined;
+  const close = SUGGESTABLE.filter(name => Math.abs(name.length - first.length) <= 1 && editDistance(first, name) === 1);
+  return close.length === 1 ? close[0] : undefined;
+}
+
 /** `!som inteiro` mantém o quadro todo (com bordas transparentes); o padrão corta para preencher. */
 export function parseFit(text: string): FitMode {
   return text.toLowerCase().split(/\s+/).slice(1).some(t => t === 'inteiro' || t === '!inteiro') ? 'inteiro' : 'cortar';
@@ -269,6 +352,26 @@ export function findMedia(message: WAMessage): MediaSource | undefined {
       message: quotedContent,
     },
   };
+}
+
+/** Vídeo mais longo que isso não vira auto-figurinha (a figurinha sem som tem até 10 s; vídeo longo só pesa na fila). */
+export const AUTO_MAX_VIDEO_SECONDS = 15;
+
+/**
+ * Mídia para a auto-figurinha (!auto on): foto, GIF ou vídeo curto mandado NA PRÓPRIA mensagem (não citado).
+ * Nunca a de visualização única (a pessoa mandou para ser vista uma vez, não para virar figurinha).
+ */
+export function autoStickerMedia(message: WAMessage): MediaSource | undefined {
+  const raw = message.message;
+  if (!raw || raw.viewOnceMessage || raw.viewOnceMessageV2 || raw.viewOnceMessageV2Extension) return undefined;
+  const content = normalizeMessageContent(raw);
+  if (content?.imageMessage?.viewOnce || content?.videoMessage?.viewOnce) return undefined;
+  if (!content?.imageMessage && !content?.videoMessage) return undefined;
+  const media = mediaOf(content);
+  if (!media || media.fileLength > 16 * 1024 * 1024) return undefined;
+  const seconds = content.videoMessage?.seconds ?? 0;
+  if (media.kind === 'video' && seconds > AUTO_MAX_VIDEO_SECONDS) return undefined;
+  return { ...media, message };
 }
 
 /** Link de TikTok/Instagram/YouTube no texto da mensagem ou, se não houver, na mensagem citada. */

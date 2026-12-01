@@ -14,6 +14,8 @@ import type { Command } from './commands.js';
 export type PendingJob = {
   id: string;
   command: Command;
+  /** Auto-figurinha (!auto on no grupo): ninguém pediu, então em caso de erro só reage com ❌, sem texto. */
+  auto?: boolean;
   text: string;
   message: WAMessage;
   /** Quando a mensagem foi enviada (ms). */

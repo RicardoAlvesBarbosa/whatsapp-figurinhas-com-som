@@ -4,15 +4,16 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import makeWASocket, {
-  DisconnectReason, downloadMediaMessage, jidDecode, normalizeMessageContent, useMultiFileAuthState,
-  type WAMessage, type WASocket,
+  DisconnectReason, downloadMediaMessage, jidDecode, jidNormalizedUser, normalizeMessageContent, useMultiFileAuthState,
+  type GroupMetadata, type WAMessage, type WASocket,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import {
-  ADMIN_HELP_TEXT, allowedNumberWarnings, clipLength, commandArgument, findMedia, findMessageLink, findSticker, formatTime, HELP_TEXT,
-  messageText, parseClip, parseCommand, parseFit, parseOnOff, parseStealArgs, parseUpdateAction, phoneVariants, STEAL_HELP,
-  type MediaCommand, type StickerSource, type UpdateAction,
+  ADMIN_HELP_TEXT, allowedNumberWarnings, autoStickerMedia, clipLength, commandArgument, findMedia, findMessageLink, findSticker, formatTime,
+  GROUP_ADMIN_COMMANDS, GROUP_OWNER_COMMANDS, helpText, messageText, parseClip, parseCommand, parseFit, parseOnOff,
+  parseStealArgs, parseUpdateAction, phoneVariants, STEAL_HELP, suggestCommand,
+  type Command, type GroupAdminCommand, type GroupOwnerCommand, type MediaCommand, type StickerSource, type UpdateAction,
 } from './commands.js';
 import {
   createAnimatedSticker, createStaticSticker, MAX_INPUT_BYTES, MAX_SECONDS, MAX_SOUND_SECONDS, type StickerResult,
@@ -23,16 +24,17 @@ import {
 } from './errors.js';
 import { checkTools, ConversionError, ffmpegVersion } from './ffmpeg.js';
 import { downloadFromLink, LinkError, PLATFORM_NAME, youtubeStart, type FoundLink, type LinkClip } from './link-download.js';
-import { Pacer, RateLimiter } from './limits.js';
+import { FloodGuard, Pacer, RateLimiter } from './limits.js';
 import { PendingStore, slimMessage, type PendingJob } from './pending.js';
 import { FairQueue, TimeoutError, withTimeout, type AddResult, type RefusalReason } from './queue.js';
 import { markConnected, setQr, startQrPage } from './qr-page.js';
 import { forgetWhatsAppVersion, whatsAppVersion } from './wa-version.js';
-import { ChatFilter } from './chat-filter.js';
+import { newPollSecret, PollMenus, pollValues, type PollMenu, type PollOption } from './poll-menu.js';
+import { GroupSettings, isGroupJid, parseGroupState, parseInviteCode, parseTarget, type GroupConfig } from './group-settings.js';
 import { installSoundStickerDecoder, sendSoundSticker, SoundMemory, stickerAudio, uploadStickerAudio } from './sound-sticker.js';
 import { parseBackground, stickerToImage, stickerToVideo } from './sticker-export.js';
 import { addStickerMetadata, inspectWebp, readStickerMetadata } from './webp.js';
-import { attachPrompt, detachPrompt, header, lines, log, paint, status } from './terminal.js';
+import { attachPrompt, detachPrompt, header, lines, log, paint, quietSignalLogs, status } from './terminal.js';
 import {
   checkForUpdate, EXIT_CRASH, EXIT_RESTART, EXIT_RESTART_INSTALL, installedVersion, ROOT, saveEnvSetting, UPDATE_INTERVAL_MS,
   type UpdateCheck,
@@ -52,14 +54,14 @@ const ADMIN_LIST = numberList(process.env.ADMIN_NUMBERS);
 const ADMIN = new Set(ADMIN_LIST.flatMap(phoneVariants));
 /** Atualização automática: ligada, a não ser que AUTO_UPDATE=false (ou "!atualizar off"). */
 let autoUpdate = process.env.AUTO_UPDATE !== 'false';
-/** ONDE o bot responde: grupos liberados/bloqueados e conversas privadas (muda com !liberar, !bloquear, !grupos, !privado). */
-const chatFilter = new ChatFilter({
-  allowedGroups: process.env.ALLOWED_GROUPS, blockedGroups: process.env.BLOCKED_GROUPS, privateChats: process.env.PRIVATE_CHATS,
-});
+/** Pausa de quem faz flood (pessoa ou grupo inteiro), em minutos. 0 = sem pausa (só o limite por minuto). */
+const FLOOD_PAUSE_MINUTES = Math.max(0, Number(process.env.FLOOD_PAUSE_MINUTES ?? 10) || 0);
 /** Nome mostrado ao tocar na figurinha (metadados EXIF). */
 const STICKER_META = { packName: process.env.STICKER_PACK_NAME ?? 'Criada por Dexter', publisher: process.env.STICKER_PUBLISHER ?? '' };
 /** DEBUG=true registra a chegada de cada mensagem e o tempo das etapas (sem conteúdo; de números, só os 4 últimos dígitos de quem foi recusado). */
 const DEBUG = process.env.DEBUG === 'true';
+// A criptografia do WhatsApp escreve dados de sessão (com chaves) direto no console: calado, a não ser em DEBUG (e mesmo assim sem os dados).
+quietSignalLogs(DEBUG);
 const CORES = availableParallelism();
 /** Rodando no Termux (Android): celular esquenta e tem menos memória, então uma figurinha por vez por padrão. */
 const TERMUX = process.platform === 'android' || !!process.env.TERMUX_VERSION;
@@ -122,6 +124,10 @@ const personLimiter = new RateLimiter(PERSON_PER_MINUTE, 60_000);
 const groupLimiter = new RateLimiter(GROUP_PER_MINUTE, 60_000);
 /** Avisos de limite: no máximo um a cada 2 minutos por pessoa/conversa, para o próprio aviso não virar flood. */
 const noticeLimiter = new RateLimiter(1, 2 * 60_000);
+/** Quem estoura o limite duas vezes em 10 minutos fica pausado (pessoa: "p:<id>"; grupo: "g:<jid>"). */
+const floodGuard = new FloodGuard(FLOOD_PAUSE_MINUTES * 60_000);
+/** Grupos e privado: onde o bot responde e as escolhas de cada grupo (dados/grupos.json). */
+const groups = new GroupSettings(DATA_DIR, { newGroups: process.env.NEW_GROUPS, privateChats: process.env.PRIVATE_CHATS });
 
 const queue = new FairQueue({
   parallel: MAX_PARALLEL, perPerson: PER_PERSON_PENDING, perChat: PER_CHAT_PENDING, maxTotal: MAX_PENDING,
@@ -182,13 +188,35 @@ function formatPhone(digits: string): string {
   return `+${digits}`;
 }
 
-const groupNames = new Map<string, string>();
+/** Dados dos grupos (nome, participantes, adms), guardados por 5 min e renovados quando o grupo muda. */
+const groupCache = new Map<string, { meta: GroupMetadata; at: number }>();
+const GROUP_CACHE_MS = 5 * 60_000;
+
+async function groupMetadata(jid: string): Promise<GroupMetadata | undefined> {
+  const cached = groupCache.get(jid);
+  if (cached && Date.now() - cached.at < GROUP_CACHE_MS) return cached.meta;
+  const meta = await socket.groupMetadata(jid).catch(() => undefined);
+  if (meta) groupCache.set(jid, { meta, at: Date.now() });
+  return meta ?? cached?.meta;
+}
+
+/** Nome do grupo para a janela do bot (sem emoji, que o cmd antigo não mostra). */
 async function groupName(jid: string): Promise<string> {
-  const cached = groupNames.get(jid);
-  if (cached) return cached;
-  const name = plainName(await socket.groupMetadata(jid).then(meta => meta.subject).catch(() => '')) || 'grupo';
-  groupNames.set(jid, name);
-  return name;
+  return plainName((await groupMetadata(jid))?.subject) || 'grupo';
+}
+
+/** Quem mandou a mensagem é administrador do grupo? (O bot não precisa ser adm para saber.) */
+async function isGroupAdmin(message: WAMessage): Promise<boolean> {
+  const jid = message.key.remoteJid;
+  return isGroupJid(jid) && isGroupAdminIn(jid, [message.key.participant, message.key.participantAlt]);
+}
+
+/** Algum destes ids (número ou @lid da mesma pessoa) é administrador do grupo `jid`? */
+async function isGroupAdminIn(jid: string, ids: (string | null | undefined)[]): Promise<boolean> {
+  const mine = ids.filter((id): id is string => !!id).map(id => jidNormalizedUser(id));
+  if (!mine.length) return false;
+  const meta = await groupMetadata(jid);
+  return !!meta?.participants.some(p => !!p.admin && mine.some(id => id === p.id || id === p.lid || id === p.phoneNumber));
 }
 
 /**
@@ -511,13 +539,14 @@ async function handle(job: PendingJob): Promise<void> {
   const { command, text, message } = job;
   if (command !== 'som' && command !== 'figurinha' && command !== 'video' && command !== 'foto' && command !== 'roubar') return;
   const problem = requestProblem(command, text, message);
-  if (problem) { await reply(message, problem); return; }
+  if (problem) { if (!job.auto) await reply(message, problem); return; }
   if (command === 'video' || command === 'foto') { await handleExport(job, command); return; }
   if (command === 'roubar') { await handleSteal(job); return; }
   const media = findMedia(message);
   const link = media ? undefined : findMessageLink(message);
   const actor = await who(message);
-  const name = commandName(command);
+  const name = job.auto ? 'auto-figurinha' : commandName(command);
+  const meta = stickerMetaFor(message.key.remoteJid);
 
   // Trecho: "!som 0:42" / "!som 0:42-0:47"; sem isso, o tempo do link do YouTube (?t=42), se houver.
   const parsedClip = parseClip(text) as Exclude<ReturnType<typeof parseClip>, { error: string }>;
@@ -559,7 +588,7 @@ async function handle(job: PendingJob): Promise<void> {
     const notices: string[] = late ? [LATE_TEXT] : [];
 
     if (media?.kind === 'image') {
-      const result = await createStaticSticker(input, fit, STICKER_META);
+      const result = await createStaticSticker(input, fit, meta);
       if (expired) return;
       await sendPlainSticker(message, result);
       if (command === 'som') notices.push('Foto não tem som 🙂 Mandei uma figurinha comum.');
@@ -573,7 +602,7 @@ async function handle(job: PendingJob): Promise<void> {
     // O áudio fica pronto bem antes da imagem: já começa a subir enquanto o vídeo é convertido.
     let uploadedAudio: UploadedAudio | undefined;
     let result = await createAnimatedSticker(input, {
-      fit, meta: STICKER_META, withAudio: command === 'som',
+      fit, meta, withAudio: command === 'som',
       startSeconds: (clip?.start ?? 0) - startOffset, maxSeconds: clipSeconds,
       onStep: DEBUG ? (step, ms) => steps.push(`${step} ${Math.round(ms)}ms`) : undefined,
       onAudio: command === 'som' ? audio => { uploadedAudio = uploadStickerAudio(socket, audio); uploadedAudio.catch(() => {}); } : undefined,
@@ -595,7 +624,7 @@ async function handle(job: PendingJob): Promise<void> {
       // Foi feita nos limites da figurinha com som (até 30 s, 1 MB) e o som não pôde ir: a figurinha comum só
       // aceita 10 s e 500 KB, então converte de novo nesses limites.
       result = await createAnimatedSticker(input, {
-        fit, meta: STICKER_META, startSeconds: (clip?.start ?? 0) - startOffset, maxSeconds: Math.min(clipSeconds, MAX_SECONDS),
+        fit, meta, startSeconds: (clip?.start ?? 0) - startOffset, maxSeconds: Math.min(clipSeconds, MAX_SECONDS),
       });
       if (expired) return;
       if (clipSeconds > MAX_SECONDS) notices.push(`Sem som a figurinha vai só até ${MAX_SECONDS} segundos.`);
@@ -622,7 +651,8 @@ async function handle(job: PendingJob): Promise<void> {
     const { user, footer } = reportError(error, name,
       { actor, context: { ...context, segundos: Math.round((performance.now() - started) / 1000) } });
     void react(message, '❌');
-    await reply(message, `${late ? `${LATE_TEXT}\n` : ''}${user}\n${footer}`);
+    // Auto-figurinha: ninguém pediu, então não manda texto de erro no grupo (fica no registro, !erros).
+    if (!job.auto) await reply(message, `${late ? `${LATE_TEXT}\n` : ''}${user}\n${footer}`);
   }
 }
 
@@ -635,7 +665,7 @@ function enqueue(job: PendingJob, actor?: string): AddResult {
     try { await handle(job); } finally { pending.remove(job.id); }
   });
   if (result.status === 'refused') {
-    void refusalNotice(message, result.reason);
+    if (!job.auto) void refusalNotice(message, result.reason);
     if (actor && result.reason !== 'repetido') log.warn(`${actor} usou ${commandName(job.command)}`, {
       pessoa: 'já tinha pedidos na fila', conversa: 'muitos pedidos desta conversa na fila', cheia: 'fila cheia',
     }[result.reason]);
@@ -822,7 +852,7 @@ const WINDOW_HELP = [
   '*atualizar*          procura e instala a versão nova agora',
   '*atualizar off / on* desliga ou liga a atualização automática',
   '*erros*              últimos erros   ·   *erros <ref>* detalhes de um',
-  '*grupos*             onde o bot responde · *grupos todos* / *grupos nenhum*',
+  '*grupos*             todos os grupos do bot · *grupos novos ativos / silenciados*',
   '*privado on / off*   liga ou desliga as conversas privadas',
   '*limpar*             limpa a tela',
   '*sair*               desliga o bot (o mesmo que Ctrl + C)',
@@ -838,7 +868,7 @@ function statusText(): string {
     row('Fila', `${queue.runningCount} fazendo · ${queue.waitingCount} esperando · até ${MAX_PARALLEL} ao mesmo tempo, ${MAX_PENDING} no total`),
     row('Quem usa', `${ALLOWED.size ? `${ALLOWED_LIST.length} número(s) do ALLOWED_NUMBERS` : 'qualquer pessoa'}` +
       `${ADMIN.size ? ` · ${ADMIN_LIST.length} dono(s) no ADMIN_NUMBERS` : ''}`),
-    row('Onde', chatFilter.summary()),
+    row('Onde', groups.summary()),
     row('Atualização', autoUpdate ? 'automática (ao abrir e a cada 6 h)' : 'desligada (digite atualizar para instalar)'),
     row('Versão', `${VERSION} · Node ${process.versions.node} · FFmpeg ${FFMPEG_VERSION ?? 'não encontrado'}`),
     row('Pendentes', `${pending.size} pedido(s) salvos em ${DATA_DIR}${DEBUG ? ' · log detalhado ligado' : ''}`),
@@ -870,10 +900,7 @@ function listenTerminal(): void {
       if (!action) log.info('use: atualizar · atualizar off · atualizar on');
       else updateAction(action, async message => log.update(message.replace(/\*/g, ''))).catch(error => logError('falha ao atualizar', error, technicalText(error)));
     } else if (name === 'grupos' || name === 'privado') {
-      chatSettingAction(name, arg)
-        // Sem emoji nem _itálico_ do WhatsApp (o cmd antigo não mostra). A janela aceita os comandos com ou sem "!".
-        .then(answer => log.block(answer.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]\s?/gu, '').replace(/(^|\s)_([^_\n]+)_/gm, '$1$2')))
-        .catch(error => logError('falha ao mudar onde o bot responde', error, technicalText(error)));
+      terminalGroupCommand(name, arg, line).catch(error => logError('falha nos grupos', error, technicalText(error)));
     } else log.info(`não conheço "${name}"`, 'digite ajuda para ver os comandos');
   });
   attachPrompt(rl);
@@ -899,48 +926,71 @@ async function onMessage(message: WAMessage): Promise<void> {
   if (sentAt && Date.now() - sentAt > MAX_AGE_MINUTES * 60_000) return;
   const text = messageText(normalizeMessageContent(message.message));
   const command = parseCommand(text);
-  if (!command || !firstTime(message)) return;
-  if (!(await allowed(message))) return;
-  // Conversa fora do filtro (grupo não liberado, ou privada desligada): fica calado. Quem cuida do bot sempre é atendido.
-  if (!chatFilter.allows(message.key.remoteJid) && !(await isAdmin(message))) {
-    if (DEBUG) log.debug(`ignorado: ${isGroup(message.key.remoteJid) ? 'grupo não liberado' : 'conversas privadas desligadas'} (${chatFilter.summary()})`);
+  const jid = message.key.remoteJid!;
+  if (!command) {
+    if (isGroupJid(jid)) await maybeAutoSticker(message, sentAt);
+    await maybeSuggest(message, text);
     return;
+  }
+  if (!firstTime(message) || !(await allowed(message))) return;
+  if (isGroupJid(jid) && groups.ensure(jid)) log.info(`grupo novo: ${await groupName(jid)}`, groups.get(jid).state);
+  const owner = await isAdmin(message);
+  const person = personOf(message);
+  // Onde o bot fica calado (quem cuida do bot é sempre atendido): grupo silenciado, privado desligado, pausa de flood, só adms.
+  if (!owner) {
+    const silence = await silenceReason(message, command, person);
+    if (silence) {
+      if (DEBUG) log.debug(`ignorado: ${silence}`);
+      return;
+    }
   }
   const actor = await who(message);
   const name = commandName(command);
   if (command === 'atualizar') { await handleUpdateCommand(text, message, actor); return; }
   if (command === 'erros') { await handleErrorsCommand(text, message, actor); return; }
-  if (command === 'liberar' || command === 'bloquear' || command === 'grupos' || command === 'privado') {
-    await handleChatCommand(command, text, message, actor);
+  if ((GROUP_OWNER_COMMANDS as readonly Command[]).includes(command)) {
+    await handleOwnerGroupCommand(command as GroupOwnerCommand, text, message, actor);
     return;
   }
   if (updating) {
-    if (await notice(message, `atualizando|${personOf(message)}`, 'Estou instalando uma versão nova do bot. Mande de novo daqui a um minuto.'))
+    if (await notice(message, `atualizando|${person}`, 'Estou instalando uma versão nova do bot. Mande de novo daqui a um minuto.'))
       log.info(`${actor} usou ${name}`, 'pedi para mandar de novo depois da atualização');
     return;
   }
 
   // Anti-flood: limite de comandos por pessoa e por grupo (quem cuida do bot não entra no limite).
-  const owner = await isAdmin(message);
-  const jid = message.key.remoteJid!;
+  // Quem estoura de novo pouco depois fica pausado (FLOOD_PAUSE_MINUTES): o bot só ignora, não bloqueia ninguém.
   if (!owner) {
-    const person = personOf(message);
     if (!personLimiter.hit(person)) {
-      if (await notice(message, `flood-pessoa|${person}`, 'Calma 🙂 Você mandou muitos pedidos seguidos. Espere um minuto e tente de novo.'))
+      const until = floodGuard.strike(`p:${person}`);
+      if (until) {
+        await notice(message, `pausa-pessoa|${person}`, `⏸️ Você mandou pedidos demais. Vou ignorar seus pedidos até ${hhmm(until)}.`);
+        log.warn(`${actor} mandou pedidos demais de novo`, `pausado até ${hhmm(until)}`);
+      } else if (await notice(message, `flood-pessoa|${person}`, 'Calma 🙂 Você mandou muitos pedidos seguidos. Espere um minuto e tente de novo.'))
         log.warn(`${actor} mandou pedidos demais`, 'pedi para esperar um minuto (o resto do minuto é ignorado)');
       return;
     }
-    if (isGroup(jid) && !groupLimiter.hit(jid)) {
-      if (await notice(message, `flood-grupo|${jid}`, 'Muitos pedidos neste grupo agora. Esperem um minuto e mandem de novo.'))
+    if (isGroupJid(jid) && !groupLimiter.hit(jid)) {
+      const until = floodGuard.strike(`g:${jid}`);
+      if (until) {
+        await notice(message, `pausa-grupo|${jid}`, `⏸️ Muitos pedidos neste grupo. Vou dar uma pausa aqui até ${hhmm(until)}.`);
+        log.warn(`${await groupName(jid)} mandou pedidos demais de novo`, `grupo pausado até ${hhmm(until)}`);
+      } else if (await notice(message, `flood-grupo|${jid}`, 'Muitos pedidos neste grupo agora. Esperem um minuto e mandem de novo.'))
         log.warn(`${await groupName(jid)} mandou pedidos demais`, 'pedi para esperarem um minuto');
       return;
     }
   }
-  if (command === 'ajuda') {
-    log.info(`${actor} usou !ajuda`);
-    await reply(message, owner ? `${HELP_TEXT}\n\n${ADMIN_HELP_TEXT}` : HELP_TEXT);
+  if ((GROUP_ADMIN_COMMANDS as readonly Command[]).includes(command)) {
+    await handleGroupAdminCommand(command as GroupAdminCommand, text, message, actor);
     return;
   }
+  if (command === 'ajuda') {
+    log.info(`${actor} usou !ajuda`);
+    const groupAdmin = owner || await isGroupAdmin(message);
+    await reply(message, helpText(text, { owner, groupAdmin }));
+    return;
+  }
+  if (!isMediaCommand(command)) return;
   // Orientação (sem mídia, tempo errado...) sai na hora, sem passar pela fila.
   const problem = requestProblem(command, text, message);
   if (problem) {
@@ -950,6 +1000,57 @@ async function onMessage(message: WAMessage): Promise<void> {
     return;
   }
   enqueue({ id: messageId(message), command, text, message: slimMessage(message), sentAt: sentAt || Date.now(), attempts: 0 }, actor);
+}
+
+const isMediaCommand = (command: Command): command is MediaCommand =>
+  command === 'som' || command === 'figurinha' || command === 'video' || command === 'foto' || command === 'roubar';
+
+/**
+ * Por que o bot fica calado com esta mensagem (para quem não cuida do bot), ou undefined se responde.
+ * Num grupo silenciado ou pausado, os adms do grupo ainda podem usar !ativar e !painel (para religar).
+ */
+async function silenceReason(message: WAMessage, command: Command, person: string): Promise<string | undefined> {
+  const jid = message.key.remoteJid!;
+  const adminRescue = command === 'ativar' || command === 'painel';
+  if (!isGroupJid(jid)) {
+    if (!groups.privateChats) return 'conversas privadas desligadas';
+    return floodGuard.pausedUntil(`p:${person}`) ? 'pessoa pausada (flood)' : undefined;
+  }
+  const config = groups.get(jid);
+  if (config.state === 'silenciado') return adminRescue && await isGroupAdmin(message) ? undefined : 'grupo silenciado';
+  if (floodGuard.pausedUntil(`g:${jid}`)) return adminRescue && await isGroupAdmin(message) ? undefined : 'grupo pausado (flood)';
+  if (floodGuard.pausedUntil(`p:${person}`)) return 'pessoa pausada (flood)';
+  if (config.adminsOnly && !(await isGroupAdmin(message))) {
+    await notice(message, `soadm|${jid}|${person}`, 'Neste grupo só os administradores usam o bot.');
+    return 'só adms neste grupo';
+  }
+  return undefined;
+}
+
+/** "!fgi" → "Quis dizer !fig?" (só onde o bot responde, e no máximo uma vez a cada 2 min por pessoa). */
+async function maybeSuggest(message: WAMessage, text: string): Promise<void> {
+  const suggestion = text.startsWith('!') ? suggestCommand(text) : undefined;
+  if (!suggestion || !firstTime(message) || !(await allowed(message))) return;
+  const person = personOf(message);
+  if (!(await isAdmin(message)) && await silenceReason(message, 'ajuda', person)) return;
+  const typed = text.trim().split(/\s+/, 1)[0];
+  await notice(message, `sugestao|${person}`, `Não conheço *${typed}*. Quis dizer *${suggestion}*? (*!menu* mostra tudo)`);
+}
+
+/** Auto-figurinha (!auto on): foto, GIF ou vídeo curto mandado no grupo vira figurinha, sem ninguém pedir. Sem avisos. */
+async function maybeAutoSticker(message: WAMessage, sentAt: number): Promise<void> {
+  const jid = message.key.remoteJid!;
+  if (message.key.fromMe) return;
+  const config = groups.get(jid);
+  if (!config.auto || config.state !== 'ativo' || updating) return;
+  const media = autoStickerMedia(message);
+  if (!media || !firstTime(message) || !(await allowed(message))) return;
+  const person = personOf(message);
+  if (floodGuard.pausedUntil(`g:${jid}`) || floodGuard.pausedUntil(`p:${person}`)) return;
+  if (config.adminsOnly && !(await isGroupAdmin(message)) && !(await isAdmin(message))) return;
+  // Álbum de fotos não é flood: só deixa de converter o que passar do limite, sem aviso nem pausa.
+  if (!personLimiter.hit(person) || !groupLimiter.hit(jid)) return;
+  enqueue({ id: messageId(message), command: 'figurinha', auto: true, text: '', message: slimMessage(message), sentAt: sentAt || Date.now(), attempts: 0 });
 }
 
 /** Texto do !erros: lista dos últimos, ou os detalhes de um pela referência. */
@@ -969,92 +1070,493 @@ async function handleErrorsCommand(text: string, message: WAMessage, actor: stri
   await reply(message, errorsText(commandArgument(text)));
 }
 
-// ---------------------------------------------------------------- onde o bot responde (!liberar, !bloquear, !grupos, !privado)
+// ---------------------------------------------------------------- grupos e privado (painel do dono e dos adms)
 const SAVE_FAILED = '\n(Não consegui gravar no arquivo .env, então isso vale só até o bot reiniciar.)';
+const GREETING = 'Oi! 👋 Eu transformo vídeos em figurinhas, até com som. Mande *!ajuda* para ver como.';
+const people = (n: number) => n === 1 ? '1 pessoa' : `${n} pessoas`;
+const hhmm = (ms: number) => new Date(ms).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
-/** Grava o filtro no .env, para valer depois de reiniciar. */
-async function saveChatFilter(): Promise<boolean> {
+/** Última lista do !grupos (o "3" de "!silenciar 3" é o 3º grupo que o dono viu). */
+let groupListing: string[] = [];
+
+/** Todos os grupos em que o bot está, em ordem de nome (e atualiza o cache de nomes e adms). */
+async function allGroups(): Promise<GroupMetadata[]> {
+  const all = Object.values(await socket.groupFetchAllParticipating());
+  const now = Date.now();
+  for (const meta of all) groupCache.set(meta.id, { meta, at: now });
+  return all.sort((a, b) => (a.subject ?? '').localeCompare(b.subject ?? '', 'pt-BR'));
+}
+
+/** Primeira vez com esta versão: os grupos em que o bot já está continuam ativos. */
+async function adoptGroups(): Promise<void> {
+  if (groups.initialized) return;
   try {
-    for (const [key, value] of Object.entries(chatFilter.envValues())) await saveEnvSetting(key, value);
-    return true;
+    const all = await allGroups();
+    groups.adopt(all.map(meta => meta.id));
+    if (all.length) log.info(`${all.length} grupo(s) registrados`, 'todos ativos, como antes · mande !grupos no privado do bot para ver');
   } catch (error) {
-    log.warn('não consegui gravar no .env', technicalText(error));
-    return false;
+    log.warn('não consegui listar os grupos agora', technicalText(error));
   }
 }
 
-/** "!grupos": onde o bot responde, com os nomes dos grupos. `*negrito*` do WhatsApp (o terminal tira). */
-async function chatFilterText(): Promise<string> {
-  const names = async (ids: Set<string>) => (await Promise.all([...ids].map(groupName))).map(name => `• ${name}`);
-  const groups = chatFilter.mode === 'todos'
-    ? chatFilter.blocked.size ? ['Grupos: *todos*, menos estes:', ...(await names(chatFilter.blocked))] : ['Grupos: *todos*']
-    : chatFilter.allowed.size ? ['Grupos: *só estes*:', ...(await names(chatFilter.allowed))] : ['Grupos: *nenhum*'];
-  return ['📍 *ONDE EU RESPONDO*', ...groups, `Conversas privadas: *${chatFilter.privateChats ? 'sim' : 'não'}*`,
-    '_Quem cuida do bot é atendido em qualquer conversa._', '',
-    'Dentro de um grupo: *!liberar* ou *!bloquear*', '*!grupos todos* · *!grupos nenhum* · *!privado on* / *!privado off*'].join('\n');
+/** Situação de um grupo numa palavra: ativo, silenciado ou pausado (flood). */
+function groupStatus(jid: string, config = groups.get(jid)): string {
+  if (config.state === 'silenciado') return '🔇 silenciado';
+  const paused = floodGuard.pausedUntil(`g:${jid}`);
+  return paused ? `⏸️ pausado até ${hhmm(paused)} (flood)` : '🔊 ativo';
 }
 
-/** "!grupos todos|nenhum" e "!privado on|off", do WhatsApp ou da janela do bot. Devolve a resposta. */
-async function chatSettingAction(command: 'grupos' | 'privado', arg: string | undefined): Promise<string> {
-  if (command === 'grupos') {
-    const to = arg?.toLowerCase();
-    if (!to) return chatFilterText();
-    if (to !== 'todos' && to !== 'nenhum') return 'Use *!grupos* para ver onde respondo, *!grupos todos* ou *!grupos nenhum*.';
-    chatFilter.reset(to);
-    const saved = await saveChatFilter();
-    return (to === 'todos' ? '✅ Pronto: respondo em *todos os grupos*.'
-      : '🔇 Pronto: não respondo em *nenhum grupo*. Para liberar um, mande *!liberar* dentro dele.') + (saved ? '' : SAVE_FAILED);
+function groupFlags(config: GroupConfig): string[] {
+  return [config.adminsOnly ? '👑 só adms' : '', config.auto ? '🤖 auto' : '', config.pack ? `🏷️ ${config.pack}` : ''].filter(Boolean);
+}
+
+/** "!grupos": todos os grupos, numerados, com o estado de cada um. */
+async function groupListText(): Promise<string> {
+  const all = await allGroups();
+  groupListing = all.map(meta => meta.id);
+  const lines = all.map((meta, i) => {
+    groups.ensure(meta.id);
+    const config = groups.get(meta.id);
+    const status = groupStatus(meta.id, config);
+    return `${i + 1}. ${status.split(' ')[0]} ${meta.subject || 'grupo sem nome'} · ${people(meta.participants.length)}` +
+      `${status.startsWith('⏸️') ? ` · ${status.slice(3)}` : ''}${groupFlags(config).map(flag => ` · ${flag}`).join('')}`;
+  });
+  return [
+    `📍 *GRUPOS (${all.length})*`,
+    ...(lines.length ? lines : ['_Ainda não estou em nenhum grupo. Mande *!entrar* com o link de um._']),
+    '',
+    `Grupos novos: *${groups.newGroups}s* · Privado: *${groups.privateChats ? 'ligado' : 'desligado'}*`,
+    ...(lines.length ? ['*!painel 1* · *!silenciar 1* · *!ativar 1* · *!sair 1*'] : []),
+    '*!entrar <link>* · *!grupos novos silenciados* · *!privado off*',
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------- painéis com enquete (tocar numa opção = clicar)
+const pollMenus = new PollMenus();
+/** Ids do próprio bot (número e @lid): é com eles que os votos das enquetes dele são cifrados. */
+const botIds = () => [socket.user?.id, socket.user?.lid].filter((id): id is string => !!id);
+const short = (text: string, max: number) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
+
+/** Manda uma enquete de uma escolha e guarda o que cada opção faz. O nome da enquete leva o painel (até 255 letras). */
+/** Último painel de cada tipo em cada conversa ("conversa|tipo|grupo"): ao mandar outro, o anterior é apagado. */
+const livePanels = new Map<string, WAMessage['key']>();
+
+async function sendPollMenu(chat: string, name: string, menu: Omit<PollMenu, 'chat' | 'secret' | 'createdAt'>, quoted?: WAMessage): Promise<boolean> {
+  // O WhatsApp não entrega enquete com menos de 2 opções (e não avisa): completa com "Fechar".
+  if (menu.options.length < 2) menu = { ...menu, options: [...menu.options, { label: '✖️ Fechar', action: 'fechar' }] };
+  const secret = newPollSecret();
+  const sent = await send(chat, { poll: { name: short(name, 255), values: pollValues(menu.options), selectableCount: 1, messageSecret: secret } },
+    quoted ? { quoted } : undefined).catch(error => { log.warn('não consegui mandar o painel', technicalText(error)); return undefined; });
+  if (!sent?.key.id) return false;
+  pollMenus.register(sent.key.id, { ...menu, chat, secret, createdAt: Date.now() });
+  const slot = `${chat}|${menu.kind}|${menu.target ?? ''}`;
+  const previous = livePanels.get(slot);
+  livePanels.set(slot, sent.key);
+  if (livePanels.size > 500) livePanels.delete(livePanels.keys().next().value!);
+  if (previous) await send(chat, { delete: previous }).catch(() => {});
+  return true;
+}
+
+/**
+ * "!painel": o painel do grupo é uma enquete. O nome mostra como o bot está; as opções mudam conforme o estado.
+ * `who`: quem pode votar (o dono, ou também os adms do grupo); para o dono aparece "Sair do grupo". `result`: o que a última ação fez.
+ */
+async function sendGroupPanel(chat: string, jid: string, options: { who: 'dono' | 'adm'; result?: string; quoted?: WAMessage }): Promise<boolean> {
+  const config = groups.get(jid);
+  const subject = (await groupMetadata(jid))?.subject || 'grupo';
+  const paused = config.state === 'ativo' && !!floodGuard.pausedUntil(`g:${jid}`);
+  const choices: PollOption[] = [
+    config.state === 'silenciado' ? { label: '🔊 Ativar o bot aqui', action: 'ativar' }
+      : paused ? { label: '▶️ Tirar a pausa de flood', action: 'ativar' } : { label: '🔇 Silenciar o bot aqui', action: 'silenciar' },
+    config.adminsOnly ? { label: '👥 Liberar para todos', action: 'soadm-off' } : { label: '👑 Só os adms usam', action: 'soadm-on' },
+    config.auto ? { label: '🤖 Desligar a auto-figurinha', action: 'auto-off' } : { label: '🤖 Ligar a auto-figurinha', action: 'auto-on' },
+    ...(config.pack ? [{ label: '🏷️ Voltar ao pacote padrão', action: 'pacote-padrao' }] : []),
+    ...(options.who === 'dono' ? [{ label: '🚪 Sair do grupo', action: 'sair' }] : []),
+  ];
+  const name = [
+    ...(options.result ? [options.result, ''] : []),
+    `⚙️ PAINEL · ${short(subject, 40)}`,
+    `${groupStatus(jid, config)} · ${config.adminsOnly ? '👑 só adms usam' : '👥 todos usam'}`,
+    `🤖 auto-figurinha: ${config.auto ? 'ligada' : 'desligada'}`,
+    `🏷️ pacote: ${short(config.pack ?? STICKER_META.packName, 40)}${config.pack ? '' : ' (padrão)'}`,
+    'Toque numa opção:',
+  ].join('\n');
+  return sendPollMenu(chat, name, { kind: 'grupo', target: jid, who: options.who, options: choices }, options.quoted);
+}
+
+/** "!grupos": depois da lista, uma enquete para abrir o painel de um grupo (até 12). */
+async function sendGroupListPoll(chat: string, quoted?: WAMessage): Promise<void> {
+  const listed = groupListing.filter(Boolean);
+  if (!listed.length) return;
+  // Um grupo só: abre o painel dele direto (não precisa escolher).
+  if (listed.length === 1) { await sendGroupPanel(chat, listed[0]!, { who: 'dono', quoted }); return; }
+  const choices = groupListing.slice(0, 12).flatMap((jid, i) => jid ? [{
+    label: `${i + 1}. ${short(groupCache.get(jid)?.meta.subject || 'grupo', 60)}`, action: `abrir:${jid}`,
+  }] : []);
+  const more = groupListing.length > 12 ? `\n(Os outros: !painel 13, !painel 14...)` : '';
+  await sendPollMenu(chat, `📍 Qual grupo abrir?${more}`, { kind: 'lista', who: 'dono', options: choices }, quoted);
+}
+
+/** "!dono": o painel de quem cuida do bot, numa enquete. */
+async function sendOwnerHub(chat: string, result?: string, quoted?: WAMessage): Promise<void> {
+  const name = [
+    ...(result ? [result, ''] : []),
+    `🛠️ PAINEL DO DONO · ${VERSION}`,
+    `${online ? '🟢 online' : '🟡 reconectando'} há ${formatAge(Math.round((Date.now() - stats.since) / 1000))} · ${stats.stickers} figurinha(s), ${stats.failures} erro(s)`,
+    `📦 fila: ${queue.runningCount} fazendo, ${queue.waitingCount} esperando`,
+    `👥 ${groups.silencedCount ? `${groups.silencedCount} grupo(s) silenciado(s)` : 'grupos ativos'} · novos: ${groups.newGroups}s`,
+    `💬 privado: ${groups.privateChats ? 'ligado' : 'desligado'} · 🔄 atualização: ${autoUpdate ? 'automática' : 'manual'}`,
+  ].join('\n');
+  await sendPollMenu(chat, name, {
+    kind: 'dono', who: 'dono', options: [
+      { label: '📍 Ver os grupos', action: 'grupos' },
+      { label: '🔄 Procurar atualização', action: 'atualizar' },
+      { label: '⚠️ Últimos erros', action: 'erros' },
+      groups.privateChats ? { label: '💬 Desligar o privado', action: 'privado-off' } : { label: '💬 Ligar o privado', action: 'privado-on' },
+      groups.newGroups === 'ativo' ? { label: '🆕 Grupos novos começam calados', action: 'novos-silenciado' }
+        : { label: '🆕 Grupos novos começam ativos', action: 'novos-ativo' },
+      { label: '📖 Todos os comandos', action: 'comandos' },
+    ],
+  }, quoted);
+}
+
+/** Muda uma configuração do grupo (pela enquete). Devolve a frase do que foi feito. */
+function applyGroupAction(jid: string, action: string): string {
+  switch (action) {
+    case 'silenciar': groups.update(jid, { state: 'silenciado' }); return '🔇 Pronto: não respondo mais aqui (continuo no grupo).';
+    case 'ativar': {
+      groups.update(jid, { state: 'ativo' });
+      return floodGuard.release(`g:${jid}`) ? '▶️ Pronto: tirei a pausa e voltei a responder.' : '🔊 Pronto: voltei a responder aqui.';
+    }
+    case 'soadm-on': groups.update(jid, { adminsOnly: true }); return '👑 Pronto: só os adms usam o bot aqui.';
+    case 'soadm-off': groups.update(jid, { adminsOnly: false }); return '👥 Pronto: todo mundo pode usar o bot aqui.';
+    case 'auto-on': groups.update(jid, { auto: true }); return '🤖 Pronto: toda foto, GIF ou vídeo de até 15 s vira figurinha.';
+    case 'auto-off': groups.update(jid, { auto: false }); return '🤖 Pronto: auto-figurinha desligada.';
+    case 'pacote-padrao': groups.update(jid, { pack: undefined, publisher: undefined }); return `🏷️ Pronto: pacote voltou a ser ${STICKER_META.packName}.`;
+    default: return '';
   }
-  const on = parseOnOff(arg);
-  if (on === undefined)
-    return `Conversas privadas: *${chatFilter.privateChats ? 'ligadas' : 'desligadas'}*. Use *!privado on* ou *!privado off*.`;
-  chatFilter.privateChats = on;
-  const saved = await saveChatFilter();
-  return (on ? '✅ Pronto: respondo nas *conversas privadas*.'
-    : '🔇 Pronto: não respondo mais em *conversas privadas* (só nos grupos).') + (saved ? '' : SAVE_FAILED);
 }
 
-async function handleChatCommand(command: 'liberar' | 'bloquear' | 'grupos' | 'privado', text: string, message: WAMessage, actor: string): Promise<void> {
+/** No máximo 1 painel a cada 30 s por pessoa no privado (o bot não sai mandando mensagem para desconhecidos). */
+const privatePanelLimiter = new RateLimiter(1, 30_000);
+
+/**
+ * "!painel" num grupo: manda o painel no PRIVADO de quem pediu, onde só ele vê e vota (o grupo fica limpo).
+ * Se não der para mandar no privado, manda no próprio grupo.
+ */
+async function sendPanelPrivately(message: WAMessage, group: string, owner: boolean): Promise<void> {
+  const key = message.key;
+  const person = personOf(message);
+  if (!privatePanelLimiter.hit(person)) {
+    await notice(message, `painel-repetido|${person}`, '📩 Já mandei o painel no seu privado. Confira a conversa comigo.');
+    return;
+  }
+  // O privado da pessoa: pelo número, se o WhatsApp mandou; senão pelo @lid. Do próprio número do bot: "conversar comigo mesmo".
+  const privateChat = key.fromMe ? jidNormalizedUser(socket.user?.id ?? '') : jidNormalizedUser(key.participantAlt?.endsWith('@s.whatsapp.net') ? key.participantAlt : key.participant ?? '');
+  const sent = privateChat && await sendGroupPanel(privateChat, group, { who: owner ? 'dono' : 'adm' });
+  if (sent) await reply(message, '📩 Mandei o painel do grupo no seu privado.');
+  else await sendGroupPanel(group, group, { who: 'adm', quoted: message });
+}
+
+/** Um voto numa enquete do bot: confere quem votou e faz o que a opção diz. */
+async function handlePollVote(message: WAMessage): Promise<void> {
+  if (!firstTime(message)) return;
+  const result = pollMenus.readVote(message, botIds());
+  if (DEBUG) log.debug(`voto em enquete: ${result.status}`);
+  if (result.status !== 'ok' && result.status !== 'expirada') return;
+  const { menu } = result;
+  const owner = await isAdmin(message);
+  const voter = [message.key.participant, message.key.participantAlt, message.key.remoteJid, message.key.remoteJidAlt]
+    .filter(id => !!id && !isGroupJid(id));
+  // Voto de quem não pode (ou de quem deixou de ser adm daquele grupo): ignora, calado.
+  if (!owner && !(menu.who === 'adm' && menu.target && await isGroupAdminIn(menu.target, voter))) return;
+  if (result.status === 'expirada') {
+    const again = menu.kind === 'dono' || menu.kind === 'lista' ? (menu.kind === 'dono' ? '!dono' : '!grupos') : '!painel';
+    await notice(message, `painel-velho|${menu.chat}`, `Esse painel é antigo. Mande *${again}* de novo para um novo.`);
+    return;
+  }
+  if (!owner && !personLimiter.hit(personOf(message))) return;
+  const { option } = result;
+  const actor = await who(message);
+  const say = (text: string) => send(menu.chat, { text }).then(() => {}, error => log.warn('não consegui responder', technicalText(error)));
+  log.info(`${actor} tocou em "${plainName(option.label)}"`, menu.kind === 'grupo' && menu.target ? await groupName(menu.target) : undefined);
+
+  if (menu.kind === 'grupo' && menu.target) {
+    if (option.action === 'sair') {
+      const subject = (await groupMetadata(menu.target))?.subject || 'grupo';
+      await sendPollMenu(menu.chat, `🚪 Sair do grupo ${short(subject, 60)}?`, {
+        kind: 'sair', target: menu.target, who: 'dono',
+        options: [{ label: '🚪 Sim, sair do grupo', action: 'sair-sim' }, { label: '✖️ Não, cancelar', action: 'cancelar' }],
+      });
+      return;
+    }
+    await sendGroupPanel(menu.chat, menu.target, { who: menu.who, result: applyGroupAction(menu.target, option.action) });
+    return;
+  }
+  if (menu.kind === 'sair' && menu.target) {
+    if (option.action !== 'sair-sim') { await say('Certo, continuo no grupo.'); return; }
+    const subject = (await groupMetadata(menu.target))?.subject || 'grupo';
+    await say(await leaveGroupNow(menu.target, actor) ? `👋 Saí do grupo *${subject}*.` : `Não consegui sair de *${subject}* agora. Tente de novo em instantes.`);
+    return;
+  }
+  if (menu.kind === 'lista' && option.action.startsWith('abrir:')) {
+    await sendGroupPanel(menu.chat, option.action.slice(6), { who: 'dono' });
+    return;
+  }
+  if (menu.kind === 'dono') {
+    switch (option.action) {
+      case 'grupos': await say(await groupListText()); await sendGroupListPoll(menu.chat); return;
+      case 'atualizar': await updateAction('agora', say); return;
+      case 'erros': await say(errorsText(undefined)); return;
+      case 'comandos': await say(ADMIN_HELP_TEXT); return;
+      case 'privado-on': case 'privado-off': {
+        groups.privateChats = option.action === 'privado-on';
+        await saveEnvSetting('PRIVATE_CHATS', String(groups.privateChats)).catch(() => {});
+        await sendOwnerHub(menu.chat, groups.privateChats ? '💬 Pronto: privado ligado.' : '💬 Pronto: privado desligado (só grupos).');
+        return;
+      }
+      case 'novos-ativo': case 'novos-silenciado': {
+        groups.newGroups = option.action === 'novos-ativo' ? 'ativo' : 'silenciado';
+        await saveEnvSetting('NEW_GROUPS', `${groups.newGroups}s`).catch(() => {});
+        await sendOwnerHub(menu.chat, `🆕 Pronto: grupos novos começam ${groups.newGroups === 'ativo' ? 'respondendo' : 'calados'}.`);
+        return;
+      }
+    }
+  }
+}
+
+/** Nome do pacote das figurinhas feitas nesta conversa (o do grupo, se o grupo escolheu um). */
+function stickerMetaFor(jid: string | null | undefined): { packName: string; publisher: string } {
+  const config = isGroupJid(jid) ? groups.get(jid) : undefined;
+  return config?.pack ? { packName: config.pack, publisher: config.publisher ?? '' } : STICKER_META;
+}
+
+/** Comandos só de quem cuida do bot: !entrar, !sair, !grupos, !privado. */
+async function handleOwnerGroupCommand(command: GroupOwnerCommand, text: string, message: WAMessage, actor: string): Promise<void> {
   if (!(await isAdmin(message))) {
     log.warn(`${actor} tentou !${command}`, 'só quem cuida do bot pode');
     await reply(message, `Só quem cuida do bot pode usar o *!${command}*.`);
     return;
   }
-  if (command === 'grupos' || command === 'privado') {
-    const answer = await chatSettingAction(command, commandArgument(text));
-    log.info(`${actor} usou ${text.trim().split(/\s+/).slice(0, 2).join(' ')}`, chatFilter.summary());
-    await reply(message, answer);
+  const arg = commandArgument(text);
+  if (command === 'grupos') {
+    const state = arg?.toLowerCase() === 'novos' ? parseGroupState(text.trim().split(/\s+/)[2]) : undefined;
+    if (arg?.toLowerCase() === 'novos') {
+      if (!state) { await reply(message, 'Use *!grupos novos ativos* ou *!grupos novos silenciados*.'); return; }
+      groups.newGroups = state;
+      const saved = await saveEnvSetting('NEW_GROUPS', `${state}s`).then(() => true, () => false);
+      log.info(`${actor} usou !grupos novos`, `grupos novos: ${state}s`);
+      await reply(message, (state === 'ativo'
+        ? '🔊 Pronto: nos grupos em que eu entrar daqui para frente, já começo *respondendo*.'
+        : '🔇 Pronto: nos grupos em que eu entrar daqui para frente, começo *calado*. Para ligar num deles: *!ativar* com o número do *!grupos*.') +
+        (saved ? '' : SAVE_FAILED));
+      return;
+    }
+    log.info(`${actor} usou !grupos`);
+    await reply(message, await groupListText());
+    await sendGroupListPoll(message.key.remoteJid!);
     return;
   }
-  const jid = message.key.remoteJid!;
-  if (!isGroup(jid)) {
-    log.info(`${actor} usou !${command}`, 'fora de grupo · expliquei que é dentro do grupo');
-    await reply(message, `Mande *!${command}* dentro do grupo que você quer ${command === 'liberar' ? 'liberar' : 'bloquear'}. Para ver a lista: *!grupos*.`);
+  if (command === 'privado') {
+    const on = parseOnOff(arg);
+    if (on === undefined) {
+      await reply(message, `Conversas privadas: *${groups.privateChats ? 'ligadas' : 'desligadas'}*. Use *!privado on* ou *!privado off*.`);
+      return;
+    }
+    groups.privateChats = on;
+    const saved = await saveEnvSetting('PRIVATE_CHATS', String(on)).then(() => true, () => false);
+    log.info(`${actor} usou !privado ${on ? 'on' : 'off'}`);
+    await reply(message, (on ? '🔊 Pronto: respondo nas *conversas privadas*.'
+      : '🔇 Pronto: não respondo mais em *conversas privadas* (só nos grupos). Quem cuida do bot continua sendo atendido.') +
+      (saved ? '' : SAVE_FAILED));
     return;
   }
-  let answer: string;
-  if (command === 'liberar') {
-    const outcome = chatFilter.allow(jid);
-    answer = {
-      'ja-liberado': `Este grupo já está liberado (${chatFilter.allowed.size} no total).`,
-      desbloqueado: '✅ Voltei a responder neste grupo.',
-      liberado: `✅ Grupo liberado. Agora respondo em ${chatFilter.allowed.size} grupo(s).`,
-      'so-liberados': '✅ Grupo liberado. A partir de agora respondo *só nos grupos liberados*; nos outros fico calado.\n' +
-        'Mande *!liberar* em cada grupo onde devo funcionar. Para voltar a responder em todos: *!grupos todos*.',
-    }[outcome];
+  if (command === 'entrar') { await joinGroup(text, message, actor); return; }
+  if (command === 'dono') {
+    log.info(`${actor} usou !dono`);
+    await sendOwnerHub(message.key.remoteJid!, undefined, message);
+    return;
+  }
+  await leaveGroup(text, message, actor);
+}
+
+async function joinGroup(text: string, message: WAMessage, actor: string): Promise<void> {
+  const quoted = messageText(normalizeMessageContent(normalizeMessageContent(message.message)?.extendedTextMessage?.contextInfo?.quotedMessage));
+  const code = parseInviteCode(text) ?? parseInviteCode(quoted);
+  if (!code) { await reply(message, 'Mande *!entrar* com o link do grupo: *!entrar https://chat.whatsapp.com/...*'); return; }
+  const info = await socket.groupGetInviteInfo(code).catch(() => undefined);
+  if (!info) {
+    log.info(`${actor} usou !entrar`, 'link inválido ou expirado');
+    await reply(message, 'Esse link não funciona: ele pode ter expirado ou sido trocado por um adm. Peça um link novo.');
+    return;
+  }
+  if (groupCache.has(info.id) || (await allGroups().catch(() => [])).some(meta => meta.id === info.id)) {
+    await reply(message, `Já estou no grupo *${info.subject}*. Mande *!grupos* para ver a lista.`);
+    return;
+  }
+  let jid: string | undefined;
+  try { jid = await socket.groupAcceptInvite(code); }
+  catch (error) {
+    log.warn(`${actor} usou !entrar`, `não consegui entrar: ${technicalText(error)}`);
+    await reply(message, `Não consegui entrar no grupo *${info.subject}*. O grupo pode estar cheio, ou o link foi trocado.`);
+    return;
+  }
+  if (!jid) {
+    log.info(`${actor} usou !entrar`, `pedi para entrar em "${plainName(info.subject)}" (precisa de aprovação)`);
+    await reply(message, `O grupo *${info.subject}* pede aprovação de um adm. Pedi para entrar; quando aprovarem, eu entro.`);
+    return;
+  }
+  groups.ensure(jid);
+  const config = groups.get(jid);
+  log.ok(`${actor} usou !entrar`, `entrei em "${plainName(info.subject)}" · ${config.state}`);
+  if (config.state === 'ativo') await send(jid, { text: GREETING }).catch(() => {});
+  await reply(message, `✅ Entrei em *${info.subject}* (${people(info.size ?? info.participants.length)}). ` +
+    (config.state === 'ativo' ? 'Já estou *respondendo* lá.' : 'Estou *calado* lá (grupos novos começam silenciados).'));
+  // O painel do grupo novo, para já mexer nele daqui.
+  if (!isGroupJid(message.key.remoteJid)) await sendGroupPanel(message.key.remoteJid!, jid, { who: 'dono' });
+}
+
+async function leaveGroup(text: string, message: WAMessage, actor: string): Promise<void> {
+  const here = message.key.remoteJid!;
+  const { target, rest } = parseTarget(text);
+  const confirmed = /^(sim|confirmar)$/i.test(rest.trim());
+  let jid: string | undefined;
+  if (typeof target === 'number') jid = groupListing[target - 1];
+  else if (isGroupJid(here)) jid = here;
+  if (!jid) {
+    await reply(message, groupListing.length ? `Não achei o grupo ${target ?? ''} na lista. Mande *!grupos* para ver os números.`.replace('  ', ' ')
+      : 'Mande *!grupos* primeiro para ver os números, depois *!sair* com o número do grupo.');
+    return;
+  }
+  const name = (await groupMetadata(jid))?.subject || 'grupo';
+  const again = typeof target === 'number' ? `!sair ${target} sim` : '!sair sim';
+  if (!confirmed) { await reply(message, `Vou sair do grupo *${name}*. Para confirmar, mande *${again}*.`); return; }
+  if (jid === here) await reply(message, 'Saindo do grupo. Tchau! 👋');
+  const left = await leaveGroupNow(jid, actor);
+  if (jid !== here) await reply(message, left ? `👋 Saí do grupo *${name}*.` : `Não consegui sair de *${name}* agora. Tente de novo em instantes.`);
+}
+
+/** Sai do grupo e esquece as escolhas dele. */
+async function leaveGroupNow(jid: string, actor: string): Promise<boolean> {
+  const name = plainName((await groupMetadata(jid))?.subject) || 'grupo';
+  try { await socket.groupLeave(jid); }
+  catch (error) { log.warn(`${actor} pediu para sair de "${name}"`, technicalText(error)); return false; }
+  groups.forget(jid);
+  groupCache.delete(jid);
+  groupListing = groupListing.map(id => id === jid ? '' : id);
+  log.ok(`${actor} pediu para sair do grupo`, `saí de "${name}"`);
+  return true;
+}
+
+/**
+ * Comandos dos adms do grupo (e de quem cuida do bot): !painel, !silenciar, !ativar, !soadm, !auto, !pacote.
+ * Dentro do grupo valem para ele; no privado, só o dono, com o número da lista ("!auto 3 on", "!silenciar todos").
+ */
+async function handleGroupAdminCommand(command: GroupAdminCommand, text: string, message: WAMessage, actor: string): Promise<void> {
+  const here = message.key.remoteJid!;
+  const owner = await isAdmin(message);
+  let jids: string[];
+  let rest: string;
+  let prefix = '';
+  if (isGroupJid(here)) {
+    if (!owner && !(await isGroupAdmin(message))) {
+      log.info(`${actor} tentou !${command}`, 'só os adms do grupo podem');
+      await reply(message, `Só os administradores do grupo podem usar o *!${command}*.`);
+      return;
+    }
+    jids = [here];
+    rest = text.trim().split(/\s+/).slice(1).join(' ');
   } else {
-    const outcome = chatFilter.block(jid);
-    answer = {
-      'ja-bloqueado': 'Já não respondo neste grupo. Para voltar: *!liberar*.',
-      bloqueado: '🔇 Pronto: não respondo mais neste grupo. Para voltar: *!liberar* aqui.',
-      removido: `🔇 Pronto: não respondo mais neste grupo. Continuo em ${chatFilter.allowed.size} grupo(s).`,
-      nenhum: '🔇 Pronto: não respondo mais neste grupo, e agora não respondo em *nenhum* grupo.\n' +
-        'Para liberar um, mande *!liberar* dentro dele; para todos, *!grupos todos*.',
-    }[outcome];
+    if (!owner) { await reply(message, `O *!${command}* é para os administradores, dentro do grupo.`); return; }
+    const parsed = parseTarget(text);
+    rest = parsed.rest;
+    if (parsed.target === 'todos' && (command === 'silenciar' || command === 'ativar')) {
+      jids = (await allGroups()).map(meta => meta.id);
+    } else if (typeof parsed.target === 'number' && groupListing[parsed.target - 1]) {
+      jids = [groupListing[parsed.target - 1]!];
+      prefix = String(parsed.target);
+    } else {
+      await reply(message, groupListing.length
+        ? `Diga o número do grupo, como na lista do *!grupos*: *!${command} 1*.`
+        : `Mande *!grupos* primeiro para ver os números, depois *!${command}* com o número do grupo.`);
+      return;
+    }
   }
-  const saved = await saveChatFilter();
-  log.info(`${actor} usou !${command}`, chatFilter.summary());
-  await reply(message, answer + (saved ? '' : SAVE_FAILED));
+  const single = jids.length === 1 ? jids[0]! : undefined;
+  const where = single ? (single === here ? 'neste grupo' : `em *${(await groupMetadata(single))?.subject || 'grupo'}*`) : `em *${jids.length} grupos*`;
+
+  let answer: string;
+  if (command === 'painel') {
+    log.info(`${actor} usou !painel${prefix ? ` ${prefix}` : ''}`, single === here ? undefined : await groupName(single!));
+    if (single !== here) { await sendGroupPanel(here, single!, { who: 'dono', quoted: message }); return; }
+    await sendPanelPrivately(message, here, owner);
+    return;
+  }
+  if (command === 'silenciar' || command === 'ativar') {
+    const state = command === 'ativar' ? 'ativo' : 'silenciado';
+    let released = false;
+    for (const jid of jids) {
+      groups.update(jid, { state });
+      if (state === 'ativo') released = floodGuard.release(`g:${jid}`) || released;
+    }
+    answer = state === 'ativo'
+      ? `🔊 Pronto: voltei a responder ${where}.${released ? ' (Tirei também a pausa de flood.)' : ''}`
+      : `🔇 Pronto: não respondo mais ${where}. Continuo no grupo, calado. Para voltar: *!ativar${prefix ? ` ${prefix}` : ''}*.`;
+  } else if (command === 'soadm' || command === 'auto') {
+    const on = parseOnOff(rest.split(/\s+/)[0]);
+    const config = groups.get(single!);
+    const current = command === 'soadm' ? !!config.adminsOnly : !!config.auto;
+    if (on === undefined) {
+      answer = command === 'soadm'
+        ? `Só adms: *${current ? 'ligado' : 'desligado'}*. Use *!soadm${prefix ? ` ${prefix}` : ''} on* ou *off*.`
+        : `Auto-figurinha: *${current ? 'ligada' : 'desligada'}*. Use *!auto${prefix ? ` ${prefix}` : ''} on* ou *off*.`;
+    } else {
+      groups.update(single!, command === 'soadm' ? { adminsOnly: on } : { auto: on });
+      answer = command === 'soadm'
+        ? (on ? `👑 Pronto: ${where} só os administradores usam o bot.` : `Pronto: ${where} todo mundo pode usar o bot.`)
+        : (on ? `🤖 Auto-figurinha *ligada* ${where}: toda foto, GIF ou vídeo de até 15 s vira figurinha.`
+          : `Auto-figurinha *desligada* ${where}.`);
+    }
+  } else {
+    // !pacote Nome | Autor · !pacote padrão
+    const value = rest.trim();
+    if (!value) {
+      const config = groups.get(single!);
+      answer = `Pacote ${where}: *${config.pack ?? STICKER_META.packName}*. Para mudar: *!pacote${prefix ? ` ${prefix}` : ''} Nome | Autor*.`;
+    } else if (/^(padr[aã]o|normal|limpar|reset)$/i.test(value)) {
+      groups.update(single!, { pack: undefined, publisher: undefined });
+      answer = `🏷️ Pronto: as figurinhas ${where} voltam a sair com o nome *${STICKER_META.packName}*.`;
+    } else {
+      const [pack = '', ...author] = value.split('|').map(part => part.trim());
+      const packName = pack.slice(0, 60), publisher = author.join(' | ').slice(0, 60);
+      if (!packName) { answer = 'Escreva o nome: *!pacote Nome do pacote | Autor* (o autor é opcional).'; }
+      else {
+        groups.update(single!, { pack: packName, publisher: publisher || undefined });
+        answer = `🏷️ Pronto: as figurinhas feitas ${where} saem com o nome *${packName}*${publisher ? ` · ${publisher}` : ''}.`;
+      }
+    }
+  }
+  log.info(`${actor} usou !${command}${prefix ? ` ${prefix}` : ''}`, groups.summary());
+  await reply(message, answer);
+}
+
+/** Na janela do bot: "grupos", "grupos novos ...", "privado on/off" (sem emoji nem _itálico_, que o cmd antigo não mostra). */
+async function terminalGroupCommand(name: 'grupos' | 'privado', arg: string | undefined, line: string): Promise<void> {
+  const plain = (text: string) => text.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]\s?/gu, '').replace(/(^|\s)_([^_\n]+)_/gm, '$1$2');
+  if (name === 'grupos' && arg?.toLowerCase() !== 'novos') { log.block(plain(await groupListText())); return; }
+  if (name === 'grupos') {
+    const state = parseGroupState(line.trim().split(/\s+/)[2]);
+    if (!state) { log.info('use: grupos novos ativos · grupos novos silenciados'); return; }
+    groups.newGroups = state;
+    await saveEnvSetting('NEW_GROUPS', `${state}s`).catch(() => {});
+    log.info(`grupos novos: ${state}s`);
+    return;
+  }
+  const on = parseOnOff(arg);
+  if (on === undefined) { log.info(`conversas privadas: ${groups.privateChats ? 'ligadas' : 'desligadas'}`, 'use: privado on · privado off'); return; }
+  groups.privateChats = on;
+  await saveEnvSetting('PRIVATE_CHATS', String(on)).catch(() => {});
+  log.info(`conversas privadas ${on ? 'ligadas' : 'desligadas'}`);
 }
 
 // ---------------------------------------------------------------- conexão
@@ -1120,6 +1622,7 @@ async function connect(): Promise<void> {
       scheduleUpdates();
       listenTerminal();
       resumePending();
+      void adoptGroups();
     }
     if (connection === 'close' && !stopping && socket === current) {
       const status = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
@@ -1154,6 +1657,22 @@ async function connect(): Promise<void> {
       reconnectTimer = setTimeout(() => { connect().catch(error => logError('falha ao reconectar', error, technicalText(error))); }, delay);
     }
   });
+  // Grupos: o bot entrou num grupo novo (alguém o adicionou, ou !entrar), mudou nome/adms, ou saiu.
+  current.ev.on('groups.upsert', metas => {
+    for (const meta of metas) {
+      groupCache.set(meta.id, { meta, at: Date.now() });
+      if (groups.ensure(meta.id)) log.info(`entrei no grupo ${plainName(meta.subject) || 'sem nome'}`, `${groups.get(meta.id).state} · mande !grupos no privado do bot para ver`);
+    }
+  });
+  current.ev.on('groups.update', updates => { for (const update of updates) if (update.id) groupCache.delete(update.id); });
+  current.ev.on('group-participants.update', ({ id, participants, action }) => {
+    groupCache.delete(id);
+    const me = [current.user?.id, current.user?.lid].filter(Boolean).map(jid => jid!.replace(/:\d+@/, '@'));
+    if (action === 'remove' && participants.some(p => me.includes(p.id) || (!!p.phoneNumber && me.includes(p.phoneNumber)))) {
+      groups.forget(id);
+      log.info('saí de um grupo', 'fui removido ou saí');
+    }
+  });
   current.ev.on('messages.upsert', ({ messages, type }) => {
     for (const message of messages) {
       if (DEBUG) logArrival(type, message);
@@ -1161,6 +1680,11 @@ async function connect(): Promise<void> {
       const sound = stickerAudio(normalizeMessageContent(message.message)?.stickerMessage);
       if (sound) soundMemory.remember(message.key.id, sound);
       if (type !== 'notify' && type !== 'append') continue;
+      // Voto numa enquete do bot (painéis): é um "clique".
+      if (normalizeMessageContent(message.message)?.pollUpdateMessage) {
+        handlePollVote(message).catch(error => reportError(error, 'enquete'));
+        continue;
+      }
       onMessage(message).catch(error => reportError(error, 'ler mensagem'));
     }
   });
@@ -1212,9 +1736,7 @@ function reopenNote(): string | undefined {
 header(VERSION, reopenNote());
 const [problems, FFMPEG_VERSION] = await Promise.all([checkTools(), ffmpegVersion()]);
 for (const warning of allowedNumberWarnings(ALLOWED_LIST)) log.warn('ALLOWED_NUMBERS', warning);
-if (chatFilter.invalid.length)
-  log.warn('ALLOWED_GROUPS / BLOCKED_GROUPS', `ignorei o que não é id de grupo: ${chatFilter.invalid.join(', ')} (use !liberar dentro do grupo)`);
-if (!chatFilter.isDefault) log.info('onde respondo', `${chatFilter.summary()} · mande !grupos para ver`);
+if (!groups.isDefault) log.info('onde respondo', `${groups.summary()} · mande !grupos no privado do bot para ver`);
 if (problems.length) {
   log.fail('o bot não pode começar');
   lines(`${problems.map(p => `  - ${p}`).join('\n')}\n\n  Instale um FFmpeg completo:\n` +

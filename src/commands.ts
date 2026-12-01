@@ -3,7 +3,8 @@ import { DEFAULT_SECONDS, MAX_SECONDS, MAX_SOUND_SECONDS, type FitMode } from '.
 import { findLink, type FoundLink } from './link-download.js';
 import { stickerAudio } from './sound-sticker.js';
 
-export type Command = 'som' | 'figurinha' | 'video' | 'foto' | 'roubar' | 'ajuda' | 'atualizar' | 'erros';
+export type Command = 'som' | 'figurinha' | 'video' | 'foto' | 'roubar' | 'ajuda' | 'atualizar' | 'erros'
+  | 'liberar' | 'bloquear' | 'grupos' | 'privado';
 /** Comandos que fazem figurinha ou mexem numa (passam pela fila). */
 export type MediaCommand = 'som' | 'figurinha' | 'video' | 'foto' | 'roubar';
 
@@ -16,6 +17,10 @@ const ALIASES: Record<string, Command> = {
   '!ajuda': 'ajuda', '!help': 'ajuda', '!comandos': 'ajuda',
   '!atualizar': 'atualizar', '!update': 'atualizar',
   '!erros': 'erros', '!erro': 'erros', '!logs': 'erros',
+  '!liberar': 'liberar', '!permitir': 'liberar',
+  '!bloquear': 'bloquear', '!silenciar': 'bloquear',
+  '!grupos': 'grupos',
+  '!privado': 'privado',
 };
 
 /**
@@ -70,6 +75,12 @@ export const ADMIN_HELP_TEXT = [
   '`!atualizar off` / `!atualizar on` → desliga ou liga a atualização automática',
   '`!erros` → últimos erros',
   '`!erros a1b2c3` → detalhes de um erro _(a ref vem na resposta de erro)_',
+  '',
+  '*ONDE O BOT RESPONDE*',
+  '`!liberar` → _(dentro do grupo)_ responder neste grupo',
+  '`!bloquear` → _(dentro do grupo)_ não responder mais aqui',
+  '`!grupos` → ver onde respondo · `!grupos todos` → todos os grupos',
+  '`!privado off` / `!privado on` → conversas privadas',
 ].join('\n');
 
 /** Explicação do !roubar, para quando usarem errado (sem responder a uma figurinha, ou sem o nome). */
@@ -107,10 +118,18 @@ export type UpdateAction = 'agora' | 'ligar' | 'desligar';
 
 /** "!atualizar" → agora; "!atualizar off/desligar" → desligar; "!atualizar on/ligar" → ligar. */
 export function parseUpdateAction(text: string): UpdateAction | undefined {
-  const arg = text.trim().split(/\s+/)[1]?.toLowerCase();
+  const arg = commandArgument(text);
   if (!arg) return 'agora';
-  if (['off', 'desligar', 'desativar', 'nao', 'não'].includes(arg)) return 'desligar';
-  if (['on', 'ligar', 'ativar', 'sim'].includes(arg)) return 'ligar';
+  const on = parseOnOff(arg);
+  return on === undefined ? undefined : on ? 'ligar' : 'desligar';
+}
+
+/** "on"/"ligar"/"sim" → true; "off"/"desligar"/"não" → false; outra coisa → undefined. */
+export function parseOnOff(arg: string | undefined): boolean | undefined {
+  const value = arg?.toLowerCase();
+  if (!value) return undefined;
+  if (['off', 'desligar', 'desativar', 'nao', 'não', 'false'].includes(value)) return false;
+  if (['on', 'ligar', 'ativar', 'sim', 'true'].includes(value)) return true;
   return undefined;
 }
 

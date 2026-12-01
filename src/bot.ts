@@ -11,7 +11,7 @@ import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import {
   ADMIN_HELP_TEXT, allowedNumberWarnings, clipLength, commandArgument, findMedia, findMessageLink, findSticker, formatTime, HELP_TEXT,
-  messageText, parseClip, parseCommand, parseFit, parseStealArgs, parseUpdateAction, phoneVariants, STEAL_HELP,
+  messageText, parseClip, parseCommand, parseFit, parseOnOff, parseStealArgs, parseUpdateAction, phoneVariants, STEAL_HELP,
   type MediaCommand, type StickerSource, type UpdateAction,
 } from './commands.js';
 import {
@@ -28,6 +28,7 @@ import { PendingStore, slimMessage, type PendingJob } from './pending.js';
 import { FairQueue, TimeoutError, withTimeout, type AddResult, type RefusalReason } from './queue.js';
 import { markConnected, setQr, startQrPage } from './qr-page.js';
 import { forgetWhatsAppVersion, whatsAppVersion } from './wa-version.js';
+import { ChatFilter } from './chat-filter.js';
 import { installSoundStickerDecoder, sendSoundSticker, SoundMemory, stickerAudio, uploadStickerAudio } from './sound-sticker.js';
 import { parseBackground, stickerToImage, stickerToVideo } from './sticker-export.js';
 import { addStickerMetadata, inspectWebp, readStickerMetadata } from './webp.js';
@@ -51,6 +52,10 @@ const ADMIN_LIST = numberList(process.env.ADMIN_NUMBERS);
 const ADMIN = new Set(ADMIN_LIST.flatMap(phoneVariants));
 /** Atualização automática: ligada, a não ser que AUTO_UPDATE=false (ou "!atualizar off"). */
 let autoUpdate = process.env.AUTO_UPDATE !== 'false';
+/** ONDE o bot responde: grupos liberados/bloqueados e conversas privadas (muda com !liberar, !bloquear, !grupos, !privado). */
+const chatFilter = new ChatFilter({
+  allowedGroups: process.env.ALLOWED_GROUPS, blockedGroups: process.env.BLOCKED_GROUPS, privateChats: process.env.PRIVATE_CHATS,
+});
 /** Nome mostrado ao tocar na figurinha (metadados EXIF). */
 const STICKER_META = { packName: process.env.STICKER_PACK_NAME ?? 'Criada por Dexter', publisher: process.env.STICKER_PUBLISHER ?? '' };
 /** DEBUG=true registra a chegada de cada mensagem e o tempo das etapas (sem conteúdo; de números, só os 4 últimos dígitos de quem foi recusado). */
@@ -817,6 +822,8 @@ const WINDOW_HELP = [
   '*atualizar*          procura e instala a versão nova agora',
   '*atualizar off / on* desliga ou liga a atualização automática',
   '*erros*              últimos erros   ·   *erros <ref>* detalhes de um',
+  '*grupos*             onde o bot responde · *grupos todos* / *grupos nenhum*',
+  '*privado on / off*   liga ou desliga as conversas privadas',
   '*limpar*             limpa a tela',
   '*sair*               desliga o bot (o mesmo que Ctrl + C)',
 ].join('\n');
@@ -831,6 +838,7 @@ function statusText(): string {
     row('Fila', `${queue.runningCount} fazendo · ${queue.waitingCount} esperando · até ${MAX_PARALLEL} ao mesmo tempo, ${MAX_PENDING} no total`),
     row('Quem usa', `${ALLOWED.size ? `${ALLOWED_LIST.length} número(s) do ALLOWED_NUMBERS` : 'qualquer pessoa'}` +
       `${ADMIN.size ? ` · ${ADMIN_LIST.length} dono(s) no ADMIN_NUMBERS` : ''}`),
+    row('Onde', chatFilter.summary()),
     row('Atualização', autoUpdate ? 'automática (ao abrir e a cada 6 h)' : 'desligada (digite atualizar para instalar)'),
     row('Versão', `${VERSION} · Node ${process.versions.node} · FFmpeg ${FFMPEG_VERSION ?? 'não encontrado'}`),
     row('Pendentes', `${pending.size} pedido(s) salvos em ${DATA_DIR}${DEBUG ? ' · log detalhado ligado' : ''}`),
@@ -861,6 +869,11 @@ function listenTerminal(): void {
       const action = parseUpdateAction(`!atualizar ${arg ?? ''}`);
       if (!action) log.info('use: atualizar · atualizar off · atualizar on');
       else updateAction(action, async message => log.update(message.replace(/\*/g, ''))).catch(error => logError('falha ao atualizar', error, technicalText(error)));
+    } else if (name === 'grupos' || name === 'privado') {
+      chatSettingAction(name, arg)
+        // Sem emoji nem _itálico_ do WhatsApp (o cmd antigo não mostra). A janela aceita os comandos com ou sem "!".
+        .then(answer => log.block(answer.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]\s?/gu, '').replace(/(^|\s)_([^_\n]+)_/gm, '$1$2')))
+        .catch(error => logError('falha ao mudar onde o bot responde', error, technicalText(error)));
     } else log.info(`não conheço "${name}"`, 'digite ajuda para ver os comandos');
   });
   attachPrompt(rl);
@@ -888,10 +901,19 @@ async function onMessage(message: WAMessage): Promise<void> {
   const command = parseCommand(text);
   if (!command || !firstTime(message)) return;
   if (!(await allowed(message))) return;
+  // Conversa fora do filtro (grupo não liberado, ou privada desligada): fica calado. Quem cuida do bot sempre é atendido.
+  if (!chatFilter.allows(message.key.remoteJid) && !(await isAdmin(message))) {
+    if (DEBUG) log.debug(`ignorado: ${isGroup(message.key.remoteJid) ? 'grupo não liberado' : 'conversas privadas desligadas'} (${chatFilter.summary()})`);
+    return;
+  }
   const actor = await who(message);
   const name = commandName(command);
   if (command === 'atualizar') { await handleUpdateCommand(text, message, actor); return; }
   if (command === 'erros') { await handleErrorsCommand(text, message, actor); return; }
+  if (command === 'liberar' || command === 'bloquear' || command === 'grupos' || command === 'privado') {
+    await handleChatCommand(command, text, message, actor);
+    return;
+  }
   if (updating) {
     if (await notice(message, `atualizando|${personOf(message)}`, 'Estou instalando uma versão nova do bot. Mande de novo daqui a um minuto.'))
       log.info(`${actor} usou ${name}`, 'pedi para mandar de novo depois da atualização');
@@ -945,6 +967,94 @@ async function handleErrorsCommand(text: string, message: WAMessage, actor: stri
   }
   log.info(`${actor} usou !erros`);
   await reply(message, errorsText(commandArgument(text)));
+}
+
+// ---------------------------------------------------------------- onde o bot responde (!liberar, !bloquear, !grupos, !privado)
+const SAVE_FAILED = '\n(Não consegui gravar no arquivo .env, então isso vale só até o bot reiniciar.)';
+
+/** Grava o filtro no .env, para valer depois de reiniciar. */
+async function saveChatFilter(): Promise<boolean> {
+  try {
+    for (const [key, value] of Object.entries(chatFilter.envValues())) await saveEnvSetting(key, value);
+    return true;
+  } catch (error) {
+    log.warn('não consegui gravar no .env', technicalText(error));
+    return false;
+  }
+}
+
+/** "!grupos": onde o bot responde, com os nomes dos grupos. `*negrito*` do WhatsApp (o terminal tira). */
+async function chatFilterText(): Promise<string> {
+  const names = async (ids: Set<string>) => (await Promise.all([...ids].map(groupName))).map(name => `• ${name}`);
+  const groups = chatFilter.mode === 'todos'
+    ? chatFilter.blocked.size ? ['Grupos: *todos*, menos estes:', ...(await names(chatFilter.blocked))] : ['Grupos: *todos*']
+    : chatFilter.allowed.size ? ['Grupos: *só estes*:', ...(await names(chatFilter.allowed))] : ['Grupos: *nenhum*'];
+  return ['📍 *ONDE EU RESPONDO*', ...groups, `Conversas privadas: *${chatFilter.privateChats ? 'sim' : 'não'}*`,
+    '_Quem cuida do bot é atendido em qualquer conversa._', '',
+    'Dentro de um grupo: *!liberar* ou *!bloquear*', '*!grupos todos* · *!grupos nenhum* · *!privado on* / *!privado off*'].join('\n');
+}
+
+/** "!grupos todos|nenhum" e "!privado on|off", do WhatsApp ou da janela do bot. Devolve a resposta. */
+async function chatSettingAction(command: 'grupos' | 'privado', arg: string | undefined): Promise<string> {
+  if (command === 'grupos') {
+    const to = arg?.toLowerCase();
+    if (!to) return chatFilterText();
+    if (to !== 'todos' && to !== 'nenhum') return 'Use *!grupos* para ver onde respondo, *!grupos todos* ou *!grupos nenhum*.';
+    chatFilter.reset(to);
+    const saved = await saveChatFilter();
+    return (to === 'todos' ? '✅ Pronto: respondo em *todos os grupos*.'
+      : '🔇 Pronto: não respondo em *nenhum grupo*. Para liberar um, mande *!liberar* dentro dele.') + (saved ? '' : SAVE_FAILED);
+  }
+  const on = parseOnOff(arg);
+  if (on === undefined)
+    return `Conversas privadas: *${chatFilter.privateChats ? 'ligadas' : 'desligadas'}*. Use *!privado on* ou *!privado off*.`;
+  chatFilter.privateChats = on;
+  const saved = await saveChatFilter();
+  return (on ? '✅ Pronto: respondo nas *conversas privadas*.'
+    : '🔇 Pronto: não respondo mais em *conversas privadas* (só nos grupos).') + (saved ? '' : SAVE_FAILED);
+}
+
+async function handleChatCommand(command: 'liberar' | 'bloquear' | 'grupos' | 'privado', text: string, message: WAMessage, actor: string): Promise<void> {
+  if (!(await isAdmin(message))) {
+    log.warn(`${actor} tentou !${command}`, 'só quem cuida do bot pode');
+    await reply(message, `Só quem cuida do bot pode usar o *!${command}*.`);
+    return;
+  }
+  if (command === 'grupos' || command === 'privado') {
+    const answer = await chatSettingAction(command, commandArgument(text));
+    log.info(`${actor} usou ${text.trim().split(/\s+/).slice(0, 2).join(' ')}`, chatFilter.summary());
+    await reply(message, answer);
+    return;
+  }
+  const jid = message.key.remoteJid!;
+  if (!isGroup(jid)) {
+    log.info(`${actor} usou !${command}`, 'fora de grupo · expliquei que é dentro do grupo');
+    await reply(message, `Mande *!${command}* dentro do grupo que você quer ${command === 'liberar' ? 'liberar' : 'bloquear'}. Para ver a lista: *!grupos*.`);
+    return;
+  }
+  let answer: string;
+  if (command === 'liberar') {
+    const outcome = chatFilter.allow(jid);
+    answer = {
+      'ja-liberado': `Este grupo já está liberado (${chatFilter.allowed.size} no total).`,
+      desbloqueado: '✅ Voltei a responder neste grupo.',
+      liberado: `✅ Grupo liberado. Agora respondo em ${chatFilter.allowed.size} grupo(s).`,
+      'so-liberados': '✅ Grupo liberado. A partir de agora respondo *só nos grupos liberados*; nos outros fico calado.\n' +
+        'Mande *!liberar* em cada grupo onde devo funcionar. Para voltar a responder em todos: *!grupos todos*.',
+    }[outcome];
+  } else {
+    const outcome = chatFilter.block(jid);
+    answer = {
+      'ja-bloqueado': 'Já não respondo neste grupo. Para voltar: *!liberar*.',
+      bloqueado: '🔇 Pronto: não respondo mais neste grupo. Para voltar: *!liberar* aqui.',
+      removido: `🔇 Pronto: não respondo mais neste grupo. Continuo em ${chatFilter.allowed.size} grupo(s).`,
+      nenhum: '🔇 Pronto: não respondo mais neste grupo, e agora não respondo em *nenhum* grupo.\n' +
+        'Para liberar um, mande *!liberar* dentro dele; para todos, *!grupos todos*.',
+    }[outcome];
+  }
+  const saved = await saveChatFilter();
+  log.info(`${actor} usou !${command}`, chatFilter.summary());
+  await reply(message, answer + (saved ? '' : SAVE_FAILED));
 }
 
 // ---------------------------------------------------------------- conexão
@@ -1102,6 +1212,9 @@ function reopenNote(): string | undefined {
 header(VERSION, reopenNote());
 const [problems, FFMPEG_VERSION] = await Promise.all([checkTools(), ffmpegVersion()]);
 for (const warning of allowedNumberWarnings(ALLOWED_LIST)) log.warn('ALLOWED_NUMBERS', warning);
+if (chatFilter.invalid.length)
+  log.warn('ALLOWED_GROUPS / BLOCKED_GROUPS', `ignorei o que não é id de grupo: ${chatFilter.invalid.join(', ')} (use !liberar dentro do grupo)`);
+if (!chatFilter.isDefault) log.info('onde respondo', `${chatFilter.summary()} · mande !grupos para ver`);
 if (problems.length) {
   log.fail('o bot não pode começar');
   lines(`${problems.map(p => `  - ${p}`).join('\n')}\n\n  Instale um FFmpeg completo:\n` +

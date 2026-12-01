@@ -83,6 +83,8 @@ atualizar à mão uma vez (baixar o ZIP de novo mantendo `sessao/` e `.env`, ou 
 | `!ajuda` | `!help`, `!comandos` | Lista os comandos (para quem cuida do bot, inclui o `!atualizar`) |
 | `!atualizar` | `!update` | **Só dono** (número do bot ou `ADMIN_NUMBERS`): atualiza agora; `off`/`on` desliga/liga a automática |
 | `!erros` | `!erro`, `!logs` | **Só dono**: últimos erros; `!erros <ref>` mostra o detalhe técnico de um |
+| `!liberar` / `!bloquear` | `!permitir` / `!silenciar` | **Só dono**, dentro do grupo: responder ou ficar calado nele (`ChatFilter` em `src/chat-filter.ts`, `handleChatCommand` em `src/bot.ts`) |
+| `!grupos` / `!privado` | | **Só dono**: `!grupos` lista onde responde; `todos`/`nenhum` recomeça; `!privado off`/`on` conversas privadas |
 
 - Funciona mandando a mídia **com a legenda** ou **respondendo** a uma mídia/link com o comando.
 - `inteiro` depois do comando (`!som inteiro`) mantém a imagem toda com bordas transparentes; o padrão corta o centro.
@@ -109,6 +111,7 @@ atualizar à mão uma vez (baixar o ZIP de novo mantendo `sessao/` e `.env`, ou 
 | "Quero que responda o que chegou com ele desligado há mais tempo" | `MAX_MESSAGE_AGE_MINUTES=600` |
 | "Quero que ligue junto com o Windows" | Dois cliques em `LIGAR-COM-O-WINDOWS.bat` (de novo desfaz) |
 | "Não quero que ele se atualize sozinho" | `AUTO_UPDATE=false` (ou digitar `atualizar off` na janela do bot) |
+| "Só quero o bot em alguns grupos" / "Uso no meu número e ele responde em tudo" | `!liberar` dentro de cada grupo (grava `ALLOWED_GROUPS`) e `!privado off` (`PRIVATE_CHATS=false`). `!bloquear` cala um grupo; `!grupos` mostra a situação |
 | "Quero usar o !atualizar do meu número" | `ADMIN_NUMBERS=5511999998888` (mesmo formato do `ALLOWED_NUMBERS`) |
 
 Depois de mudar o `.env`, é preciso **parar (`Ctrl + C`) e rodar `npm start` de novo**.
@@ -134,6 +137,7 @@ Vazio em `ALLOWED_NUMBERS` = **qualquer pessoa** pode usar. O próprio número d
 | `src/pending.ts` | Pedidos salvos em `dados/pedidos.json` para retomar depois de queda/atualização (abandona após 2 quedas: `TRAVOU`) |
 | `scripts/ligar-com-windows.ps1` + `LIGAR-COM-O-WINDOWS.bat` | Atalho na pasta Inicializar do Windows (alterna ligado/desligado) |
 | `src/qr-page.ts` | Página local com o QR |
+| `src/chat-filter.ts` | ONDE o bot responde (`ALLOWED_NUMBERS` é QUEM): modo "todos" (menos `BLOCKED_GROUPS`) ou "lista" (`ALLOWED_GROUPS`, `nenhum` = nenhum), e `PRIVATE_CHATS`. `allow`/`block` mudam o modo como a pessoa espera; `envValues` é o que se grava no `.env`. Dono é sempre atendido (em `onMessage`) |
 | `src/wa-version.ts` | Versão do WhatsApp Web informada ao conectar: pergunta a atual a web.whatsapp.com (`whatsAppVersion`, guarda 6 h); se falhar, usa `FALLBACK_WA_VERSION` (**atualize a cada lançamento**). Versão velha dá erro 405 |
 | `src/updater.ts` | Atualização automática: `checkForUpdate()` (git ou pacote do GitHub), `installTarball`, `saveEnvSetting`. Nunca toca `.env`, `sessao/`, `saida/`, `node_modules/` |
 | `scripts/iniciar-bot.mjs` | O que o `npm start` roda: abre `src/bot.ts` e o reabre quando ele sai com 75 (atualizou) ou 76 (atualizou e precisa de `npm ci`). JS puro, só módulos do Node |

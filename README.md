@@ -61,6 +61,7 @@ O bot roda no seu computador ou servidor, conectado a um número de WhatsApp com
 - 🏷️ **Nome do pacote personalizado** ("Criada por …") gravado na figurinha.
 - 🛟 **Nunca deixa ninguém sem resposta**: se o som falhar, manda a versão sem som e explica o motivo. Todo erro volta numa frase curta com um código (ex.: `erro REDE · ref a1b2c3`) que quem cuida do bot consulta com `!erros`.
 - 🧵 **Fila justa para grupos**: faz várias figurinhas ao mesmo tempo, reveza entre as conversas (um grupo agitado não trava o privado de ninguém) e mostra a espera com a reação 🕒, sem mensagens de "você é o 3º".
+- 📍 **Escolha onde ele responde**: só em alguns grupos, em todos menos alguns, ou sem conversas privadas. Quem cuida do bot manda `!liberar` ou `!bloquear` dentro do grupo, sem editar nada. Bom para quem roda o bot no próprio número.
 - 🛡️ **Anti-flood**: limite de pedidos por pessoa e por grupo, e ritmo seguro de envio para o número não ser bloqueado.
 - ♻️ **Aguenta quedas**: se a internet cair, reconecta sozinho e responde o que chegou enquanto estava fora (até 3 h). Se o bot cair, reabre sozinho e retoma os pedidos que ficaram pela metade.
 - 🔒 **Privado**: a conversão é local, com FFmpeg, e os vídeos não passam por serviços de conversão. Links são baixados da própria plataforma (no TikTok, uma das fontes de reserva usa o site SSSTik).
@@ -79,6 +80,8 @@ O bot roda no seu computador ou servidor, conectado a um número de WhatsApp com
 | `!roubar Pacote \| Autor` (ou `!renomear`) | Responda a uma figurinha e ela volta com **o seu nome de pacote** (e autor, opcional). Figurinha com som continua com som. Usou errado? O bot explica como faz. |
 | `!ajuda` | Lista os comandos. |
 | `!atualizar` | **Só para quem cuida do bot** (não aparece para os outros). Confere se há versão nova e instala agora. `!atualizar off` / `on` desliga ou liga a [atualização automática](#atualização-automática). |
+| `!liberar` / `!bloquear` | **Só para quem cuida do bot**, mandado dentro de um grupo: o bot passa a responder ou fica calado nesse grupo. Veja [Onde o bot responde](#onde-o-bot-responde). |
+| `!grupos` / `!privado` | **Só para quem cuida do bot**: `!grupos` mostra onde ele responde; `!grupos todos` ou `!grupos nenhum` recomeça; `!privado off` / `on` desliga ou liga as conversas privadas. |
 
 - Formatos de tempo aceitos: `42`, `42s`, `0:42`, `1:02:03`. No YouTube, o link de "Compartilhar › Começar em" (`?t=42`) já define o início.
 - Também dá para **responder** a uma mensagem que tenha o link ou o vídeo com o comando.
@@ -203,7 +206,24 @@ FIGURINHAS COM SOM  v9d39d37
 ›
 ```
 
-No `›` dá para digitar: `status` (conexão, fila, versão, contagem), `atualizar`, `atualizar off`/`on`, `erros`, `erros <ref>`, `limpar`, `ajuda` e `sair`. Os números de quem usou aparecem só na janela; o registro de erros em `dados/` não guarda telefones.
+No `›` dá para digitar: `status` (conexão, fila, versão, contagem), `atualizar`, `atualizar off`/`on`, `erros`, `erros <ref>`, `grupos`, `grupos todos`/`nenhum`, `privado on`/`off`, `limpar`, `ajuda` e `sair`. Os números de quem usou aparecem só na janela; o registro de erros em `dados/` não guarda telefones.
+
+## Onde o bot responde
+
+O `ALLOWED_NUMBERS` escolhe **quem** pode usar o bot. Para escolher **onde** (em que grupos, e se nas conversas privadas), quem cuida do bot manda, pelo WhatsApp:
+
+| Comando | Onde mandar | O que acontece |
+|---|---|---|
+| `!liberar` | Dentro do grupo | O bot passa a responder **só nos grupos liberados**. Mande em cada grupo onde ele deve funcionar; nos outros, ele fica calado (não responde nada). |
+| `!bloquear` | Dentro do grupo | O bot para de responder nesse grupo. |
+| `!grupos` | Em qualquer conversa | Mostra onde o bot responde, com os nomes dos grupos. |
+| `!grupos todos` / `!grupos nenhum` | Em qualquer conversa | Volta a responder em todos os grupos, ou em nenhum. |
+| `!privado off` / `!privado on` | Em qualquer conversa | Desliga ou liga as conversas privadas (com `off`, ele só funciona em grupos). |
+
+- Por padrão ele responde em todo lugar, como antes. Em todos os grupos, `!bloquear` cala só aquele grupo; o primeiro `!liberar` muda para "só os liberados".
+- **Quem cuida do bot** (o número do bot e o `ADMIN_NUMBERS`) é sempre atendido, em qualquer conversa.
+- O bot grava a escolha no `.env` (`ALLOWED_GROUPS`, `BLOCKED_GROUPS`, `PRIVATE_CHATS`), então vale depois de reiniciar. Na janela do bot, `grupos` e `privado on`/`off` também funcionam.
+- Rodando o bot no **seu próprio número**? Mande `!liberar` só nos grupos certos e `!privado off`: assim ninguém dispara o bot nas suas outras conversas.
 
 ## Fila, anti-flood e quedas
 
@@ -262,6 +282,9 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 |---|---|---|
 | `ALLOWED_NUMBERS` | vazio (todos) | Números que podem usar o bot (só dígitos, com DDI e DDD, separados por vírgula). Ex.: `5511999998888`. Número brasileiro sem o 55, ou com/sem o 9 da frente, também é reconhecido. |
 | `ADMIN_NUMBERS` | vazio | Números de quem cuida do bot e pode usar o `!atualizar` (mesmo formato do `ALLOWED_NUMBERS`). O próprio número do bot sempre pode. |
+| `ALLOWED_GROUPS` | vazio (todos) | Grupos onde o bot responde (ids `120363...@g.us`, separados por vírgula); `nenhum` = nenhum grupo. Mais fácil: `!liberar` dentro do grupo, que grava aqui. Veja [Onde o bot responde](#onde-o-bot-responde). |
+| `BLOCKED_GROUPS` | vazio | Grupos onde o bot **não** responde, quando `ALLOWED_GROUPS` está vazio. `!bloquear` grava aqui. |
+| `PRIVATE_CHATS` | `true` | `false` = não responde em conversas privadas, só em grupos (`!privado off`). |
 | `AUTO_UPDATE` | `true` | `false` desliga a [atualização automática](#atualização-automática). O `!atualizar off`/`on` muda esse valor. |
 | `PAIRING_NUMBER` | vazio (QR code) | Número do bot, para conectar por **código** em vez de QR. Necessário quando o bot roda no mesmo celular do WhatsApp ([Termux](#termux-android)). |
 | `STICKER_PACK_NAME` | `Criada por Dexter` | Nome que aparece ao tocar na figurinha. |
@@ -365,7 +388,7 @@ Está começando: desde novembro de 2026 o WhatsApp libera aos poucos, para algu
 Mande `!som 1:23 <link>` (começa em 1:23 e usa 10 s) ou `!som 1:23-1:45 <link>` (só esse pedaço, de até 30 s). Ou, no YouTube, use **Compartilhar › Começar em** e mande o link com `!som`. Só o trecho é baixado, então funciona até com vídeos de horas.
 
 **Funciona em grupo?**
-Sim. Qualquer participante pode mandar `!som` com um vídeo ou respondendo a um vídeo do grupo (respeitando `ALLOWED_NUMBERS`, se configurado).
+Sim. Qualquer participante pode mandar `!som` com um vídeo ou respondendo a um vídeo do grupo (respeitando `ALLOWED_NUMBERS`, se configurado). Para o bot funcionar só em alguns grupos, quem cuida dele manda `!liberar` dentro de cada um ([Onde o bot responde](#onde-o-bot-responde)).
 
 **Por que a figurinha chegou sem som?**
 O bot responde com o motivo: o vídeo não tinha áudio, o áudio era mudo, ou o WhatsApp recusou a versão com som. Nesse caso ele manda a versão sem som para você não ficar sem nada.
@@ -388,7 +411,7 @@ Sim, o bot precisa estar rodando para responder. Se ficar fora do ar por pouco t
 | Termux: o bot para com a tela apagada | Rode `termux-wake-lock` e tire o Termux da economia de bateria nas configurações do Android. |
 | O `INICIAR-WINDOWS.bat` diz que não achou o FFmpeg logo depois de instalar | Feche a janela e abra o arquivo de novo (o Windows só enxerga programas novos numa janela nova). |
 | "Não entendi o tempo…" | Use `!som 0:42` ou `!som 0:42-0:47` (minutos:segundos). |
-| Bot não responde | Rode com `DEBUG=true` e veja se as mensagens chegam; confira `ALLOWED_NUMBERS`. |
+| Bot não responde | Rode com `DEBUG=true` e veja se as mensagens chegam; confira `ALLOWED_NUMBERS` e onde ele responde (`!grupos`, ou `status` na janela). |
 | Alguém recebeu "erro XYZ · ref abc123" | Mande `!erros abc123` ao bot (ou digite `erros abc123` na janela) para ver o detalhe técnico. |
 | "O bot caiu 5 vezes em 10 minutos" | Leia o erro na tela (ou em `dados/erros.jsonl`), resolva e abra o bot de novo. |
 | "Outra cópia do bot abriu esta mesma sessão" | Só pode haver um bot rodando por sessão. Feche o outro. |
@@ -417,6 +440,7 @@ Sim, o bot precisa estar rodando para responder. Se ficar fora do ar por pouco t
 - Fills the 512×512 square (center crop) or keeps the whole frame with transparent borders (`!som inteiro`).
 - Custom sticker pack name, per-user fair queue, friendly error messages, silent-audio detection, graceful fallback to a regular sticker.
 - Runs on a phone: Termux (Android) is supported via `bash iniciar-termux.sh`, linking with a pairing code instead of a QR code (`PAIRING_NUMBER`).
+- Choose where it answers: the owner sends `!liberar` (allow) or `!bloquear` (block) inside a group, `!grupos` to list, `!privado off` to ignore private chats (`ALLOWED_GROUPS`, `BLOCKED_GROUPS`, `PRIVATE_CHATS`). Useful when running the bot on your personal number.
 - Self-updating: checks every 6 hours for a new [published release](https://github.com/coelhobugado/whatsapp-figurinhas-com-som/releases) (fast-forward to the release tag for clones, release tarball for ZIP installs), then restarts itself. The bot owner can turn it off with `!atualizar off` (or `AUTO_UPDATE=false`).
 - Conversion runs locally; no third-party conversion service. Links are fetched from the platforms themselves (one TikTok fallback uses SSSTik).
 

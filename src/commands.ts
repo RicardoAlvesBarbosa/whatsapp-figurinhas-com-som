@@ -70,6 +70,7 @@ export const ADMIN_HELP_TEXT = [
   '`!painel 3` · `!silenciar 3` · `!ativar 3` · `!sair 3` → o grupo 3 da lista',
   '`!silenciar todos` / `!ativar todos`',
   '`!grupos novos silenciados` / `ativos` → como começam os grupos novos',
+  '`!grupos dono responde` / `calado` → nos grupos silenciados, atendo você ou não',
   '`!privado off` / `on` → conversas privadas',
 ].join('\n');
 

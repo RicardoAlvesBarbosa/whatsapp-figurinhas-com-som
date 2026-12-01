@@ -226,11 +226,12 @@ Quem cuida do bot (o número do bot e o `ADMIN_NUMBERS`) manda, de preferência 
 | `!dono` | Painel de quem cuida do bot: conexão, fila, versão, grupos, privado e atualização, com atalhos para ver os grupos, procurar atualização, ver erros e ligar/desligar o privado. |
 | `!grupos` | Lista **todos os grupos** em que o bot está, numerados, com 🔊 ativo, 🔇 silenciado ou ⏸️ pausado, e o que cada um ligou (👑 só adms, 🤖 auto, 🏷️ pacote). Em seguida, uma enquete para abrir o painel de um grupo (com um grupo só, o painel dele já vem). |
 | `!painel 3` | O painel do grupo 3 da lista. |
-| `!silenciar 3` / `!ativar 3` | Cala ou religa o bot no grupo 3 (ele continua no grupo). `!silenciar todos` / `!ativar todos` vale para todos. |
+| `!silenciar 3` / `!ativar 3` | Cala ou religa o bot no grupo 3 (ele continua no grupo). `!silenciar todos` / `!ativar todos` vale para todos (no privado ou de dentro de qualquer grupo). |
 | `!soadm 3 on`, `!auto 3 on`, `!pacote 3 Nome \| Autor` | O mesmo que os adms fazem dentro do grupo, mas de longe. |
 | `!sair 3` | Sai do grupo 3 (pede confirmação: `!sair 3 sim`). Dentro de um grupo, `!sair sim`. |
 | `!grupos novos silenciados` / `ativos` | Como começam os grupos em que o bot entrar daqui para frente. Silenciados: ele entra calado e você ativa os que quiser. |
 | `!privado off` / `on` | Desliga ou liga as conversas privadas (com `off`, ele só funciona em grupos). |
+| `!grupos dono responde` / `calado` | Nos grupos silenciados, o bot atende você ou fica calado para você também (o padrão). Também no `!dono`. |
 
 Os números seguem a **última lista** que você viu no `!grupos`. Rodando o bot no **seu próprio número**? Use `!grupos novos silenciados`, `!silenciar todos`, `!ativar` só nos grupos certos e `!privado off`: assim ninguém dispara o bot nas suas outras conversas.
 
@@ -252,7 +253,7 @@ Os adms veem a linha do `!painel` no `!menu` (e os comandos de texto em `!ajuda 
 
 - As escolhas de cada grupo ficam em `dados/grupos.json` (só ids de grupo e as escolhas, nenhum telefone). Na primeira vez com esta versão, os grupos em que o bot já está continuam **ativos**, como antes.
 - As regras gerais ficam no `.env`: `NEW_GROUPS` (grupos novos) e `PRIVATE_CHATS` (conversas privadas). Os comandos gravam lá sozinhos.
-- **Quem cuida do bot é sempre atendido**, em qualquer conversa, mesmo num grupo silenciado.
+- **Quem cuida do bot é sempre atendido**, em qualquer conversa, menos nos grupos silenciados: lá o bot fica calado para ele também, e só `!ativar` e `!painel` funcionam. Quem prefere continuar sendo atendido nesses grupos manda `!grupos dono responde` (e `!grupos dono calado` para voltar); a escolha fica salva no `.env`.
 - Na janela do bot, `grupos`, `grupos novos ...` e `privado on`/`off` também funcionam.
 
 ## Fila, anti-flood e quedas
@@ -317,6 +318,7 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 | `NEW_GROUPS` | `ativos` | Como começam os grupos em que o bot entrar: `ativos` (já respondendo) ou `silenciados` (calado até alguém mandar `!ativar`). `!grupos novos ...` grava aqui. |
 | `FLOOD_PAUSE_MINUTES` | `10` | Pausa de quem passa do limite de novo pouco depois (pessoa ou grupo). `0` = sem pausa. |
 | `PRIVATE_CHATS` | `true` | `false` = não responde em conversas privadas, só em grupos (`!privado off`). |
+| `OWNER_IN_SILENCED_GROUPS` | `false` | `true` = quem cuida do bot continua sendo atendido nos grupos silenciados. Com `false`, lá o bot fica calado para ele também (só `!ativar` e `!painel` funcionam). `!grupos dono responde`/`calado` grava aqui. |
 | `AUTO_UPDATE` | `true` | `false` desliga a [atualização automática](#atualização-automática). O `!atualizar off`/`on` muda esse valor. |
 | `PAIRING_NUMBER` | vazio (QR code) | Número do bot, para conectar por **código** em vez de QR. Necessário quando o bot roda no mesmo celular do WhatsApp ([Termux](#termux-android)). |
 | `STICKER_PACK_NAME` | `Criada por Dexter` | Nome que aparece ao tocar na figurinha. |

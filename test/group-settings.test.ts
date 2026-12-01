@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WAMessage } from '@whiskeysockets/baileys';
-import { GroupSettings, parseGroupState, parseInviteCode, parseTarget } from '../src/group-settings.js';
+import { commandScope, GroupSettings, parseGroupState, parseOwnerInSilenced, parseInviteCode, parseTarget } from '../src/group-settings.js';
 import { FloodGuard } from '../src/limits.js';
 import {
   ADMIN_HELP_TEXT, AUTO_MAX_VIDEO_SECONDS, autoStickerMedia, GROUP_ADMIN_HELP_TEXT, HELP_TEXT, helpText, parseCommand, parseOnOff, parseUpdateAction,
@@ -78,6 +78,36 @@ test('link de convite, número da lista e estado', () => {
   assert.equal(parseGroupState('silenciados'), 'silenciado');
   assert.equal(parseGroupState('Ativos'), 'ativo');
   assert.equal(parseGroupState('talvez'), undefined);
+});
+
+test('grupos: num grupo silenciado o bot cala para o dono também, a não ser que ele escolha ser atendido', () => {
+  const GROUP = '120363000000000009@g.us';
+  const settings = new GroupSettings(undefined);
+  assert.equal(settings.ownerInSilenced, false, 'padrão: silenciado é calado para todos');
+  assert.equal(settings.silencesOwner(GROUP, 'som'), false, 'grupo ativo: atende');
+  settings.update(GROUP, { state: 'silenciado' });
+  for (const command of ['som', 'figurinha', 'video', 'foto', 'roubar', 'ajuda']) assert.equal(settings.silencesOwner(GROUP, command), true, command);
+  for (const command of ['ativar', 'painel', 'silenciar', 'grupos', 'dono', 'atualizar', 'erros']) assert.equal(settings.silencesOwner(GROUP, command), false, `${command} continua, para religar`);
+  assert.equal(settings.silencesOwner('5562911112222@s.whatsapp.net', 'som'), false, 'o privado não é afetado');
+  settings.ownerInSilenced = true;
+  assert.equal(settings.silencesOwner(GROUP, 'som'), false, '"!grupos dono responde"');
+  assert.equal(new GroupSettings(undefined, { ownerInSilenced: 'true' }).ownerInSilenced, true, 'vem do .env');
+  assert.equal(parseOwnerInSilenced('responde'), true);
+  assert.equal(parseOwnerInSilenced('Calado'), false);
+  assert.equal(parseOwnerInSilenced('talvez'), undefined);
+});
+
+test('grupos: "!silenciar todos" do dono dentro de um grupo vale para todos (issue #15)', () => {
+  const scope = (inGroup: boolean, owner: boolean, text: string) =>
+    commandScope({ inGroup, owner, command: text.slice(1).split(' ')[0]!, target: parseTarget(text).target });
+  assert.equal(scope(true, true, '!silenciar todos'), 'alvo', 'dono, de dentro de um grupo');
+  assert.equal(scope(true, true, '!ativar todos'), 'alvo');
+  assert.equal(scope(true, true, '!auto 3 on'), 'alvo');
+  assert.equal(scope(false, true, '!silenciar todos'), 'alvo', 'dono, no privado');
+  assert.equal(scope(true, true, '!silenciar'), 'aqui', 'sem alvo: o grupo onde foi mandado');
+  assert.equal(scope(true, true, '!pacote 3 Irmãos'), 'aqui', '"3 Irmãos" é o nome do pacote');
+  assert.equal(scope(true, false, '!silenciar todos'), 'so-dono', 'adm não mexe nos outros grupos');
+  assert.equal(scope(true, false, '!silenciar 2'), 'aqui');
 });
 
 test('pausa por flood: dois estouros em 10 min pausam; o mesmo minuto conta uma vez só; !ativar tira', () => {

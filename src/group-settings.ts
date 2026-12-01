@@ -7,7 +7,8 @@
  * - auto-figurinha: toda foto, GIF ou vídeo curto mandado no grupo vira figurinha;
  * - nome do pacote das figurinhas feitas ali.
  *
- * Regras gerais: o estado dos grupos NOVOS (NEW_GROUPS) e se as conversas privadas funcionam (PRIVATE_CHATS).
+ * Regras gerais: o estado dos grupos NOVOS (NEW_GROUPS), se as conversas privadas funcionam (PRIVATE_CHATS)
+ * e se quem cuida do bot é atendido nos grupos silenciados (OWNER_IN_SILENCED_GROUPS; padrão: não, calado para todos).
  * Na primeira vez (sem dados/grupos.json), os grupos em que o bot já está ficam ativos, como antes.
  * Fica em dados/grupos.json: só ids de grupo e as escolhas, nenhum telefone nem conteúdo de mensagem.
  */
@@ -57,18 +58,48 @@ export function parseTarget(text: string): { target?: number | 'todos'; rest: st
   return { rest: parts.join(' ') };
 }
 
+/**
+ * A quais grupos vale um comando de adm (!silenciar, !auto, !painel...):
+ * - 'aqui': só o grupo onde foi mandado (adms, ou o dono sem número/todos);
+ * - 'alvo': o grupo/os grupos de `parseTarget` (o dono, no privado ou de dentro de qualquer grupo);
+ * - 'so-dono': um adm tentou "todos" (só o dono mexe em todos os grupos).
+ * O !pacote dentro do grupo é sempre 'aqui': "!pacote 3 Irmãos" é um nome.
+ */
+export function commandScope(options: { inGroup: boolean; owner: boolean; command: string; target?: number | 'todos' }): 'aqui' | 'alvo' | 'so-dono' {
+  const { inGroup, owner, command, target } = options;
+  if (!inGroup) return 'alvo';
+  if (command === 'pacote' || target === undefined) return 'aqui';
+  if (owner) return 'alvo';
+  return target === 'todos' ? 'so-dono' : 'aqui';
+}
+
+/** O que fica calado para o dono num grupo silenciado: o resto (!ativar, !painel, comandos do dono) continua, para ele religar. */
+const OWNER_QUIET_COMMANDS = new Set(['som', 'figurinha', 'video', 'foto', 'roubar', 'ajuda']);
+
+/** "responde"/"on" → true; "calado"/"off" → false (para "!grupos dono ..." e OWNER_IN_SILENCED_GROUPS). */
+export function parseOwnerInSilenced(value: string | undefined): boolean | undefined {
+  const v = value?.trim().toLowerCase();
+  if (!v) return undefined;
+  if (/^(responde|respondendo|atendido|on|sim|true|1)$/.test(v)) return true;
+  if (/^(calado|silenciado|off|nao|não|false|0)$/.test(v)) return false;
+  return undefined;
+}
+
 export class GroupSettings {
   /** Estado dos grupos em que o bot entrar daqui para frente. */
   newGroups: GroupState;
   privateChats: boolean;
+  /** Quem cuida do bot é atendido nos grupos silenciados? Padrão: não (silenciado é calado para todos). */
+  ownerInSilenced: boolean;
   /** Já registrou os grupos em que o bot estava (para eles continuarem ativos). */
   initialized = false;
   private readonly groups = new Map<string, GroupConfig>();
   private readonly file: string | undefined;
 
-  constructor(dir: string | undefined, options: { newGroups?: string; privateChats?: string } = {}) {
+  constructor(dir: string | undefined, options: { newGroups?: string; privateChats?: string; ownerInSilenced?: string } = {}) {
     this.newGroups = parseGroupState(options.newGroups) ?? 'ativo';
     this.privateChats = !/^(false|nao|não|off|0)$/i.test(options.privateChats?.trim() ?? '');
+    this.ownerInSilenced = parseOwnerInSilenced(options.ownerInSilenced) ?? false;
     this.file = dir ? join(dir, 'grupos.json') : undefined;
     if (!this.file) return;
     try {
@@ -121,6 +152,14 @@ export class GroupSettings {
     return isGroupJid(jid) ? this.get(jid).state === 'ativo' : this.privateChats;
   }
 
+  /**
+   * O bot fica calado para quem cuida dele com este comando nesta conversa? Só num grupo silenciado (a não ser que
+   * o dono tenha escolhido "!grupos dono responde"), e só para figurinha e menu: !ativar, !painel e os comandos do dono continuam.
+   */
+  silencesOwner(jid: string | null | undefined, command: string): boolean {
+    return !this.ownerInSilenced && isGroupJid(jid) && this.get(jid).state === 'silenciado' && OWNER_QUIET_COMMANDS.has(command);
+  }
+
   get silencedCount(): number {
     return [...this.groups.values()].filter(g => g.state === 'silenciado').length;
   }
@@ -128,10 +167,10 @@ export class GroupSettings {
   /** Uma linha para o "status": "2 grupo(s) silenciado(s) · grupos novos: ativos · privado: sim". */
   summary(): string {
     const silenced = this.silencedCount;
-    return `${silenced ? `${silenced} grupo(s) silenciado(s)` : 'todos os grupos ativos'} · grupos novos: ${this.newGroups}s · privado: ${this.privateChats ? 'sim' : 'não'}`;
+    return `${silenced ? `${silenced} grupo(s) silenciado(s)` : 'todos os grupos ativos'} · grupos novos: ${this.newGroups}s · privado: ${this.privateChats ? 'sim' : 'não'}${this.ownerInSilenced ? ' · dono atendido nos silenciados' : ''}`;
   }
 
-  get isDefault(): boolean { return !this.silencedCount && this.newGroups === 'ativo' && this.privateChats; }
+  get isDefault(): boolean { return !this.silencedCount && this.newGroups === 'ativo' && this.privateChats && !this.ownerInSilenced; }
 
   save(): void {
     if (!this.file) return;

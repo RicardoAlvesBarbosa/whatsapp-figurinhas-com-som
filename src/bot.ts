@@ -16,7 +16,8 @@ import {
   type Command, type GroupAdminCommand, type GroupOwnerCommand, type MediaCommand, type StickerSource, type UpdateAction,
 } from './commands.js';
 import {
-  createAnimatedSticker, createStaticSticker, MAX_INPUT_BYTES, MAX_SECONDS, MAX_SOUND_SECONDS, type StickerResult,
+  createAnimatedSticker, createStaticSticker, MAX_ANIMATED_BYTES, MAX_INPUT_BYTES, MAX_SECONDS, MAX_SOUND_BYTES, MAX_SOUND_SECONDS,
+  MAX_STATIC_BYTES, normalizeStickerAudio, stillToAnimated, type StickerResult,
 } from './convert.js';
 import {
   classifyError, DownloadError, errorFooter, ErrorLog, formatErrorDetail, formatErrorList, SendError, technicalText,
@@ -28,6 +29,7 @@ import { FloodGuard, Pacer, RateLimiter } from './limits.js';
 import { PendingStore, slimMessage, type PendingJob } from './pending.js';
 import { FairQueue, TimeoutError, withTimeout, type AddResult, type RefusalReason } from './queue.js';
 import { markConnected, setQr, startQrPage } from './qr-page.js';
+import { InboxError, isWebp, loadOrCreateToken, startLocalInbox, type InboxFile, type InboxResult, type InboxSticker } from './local-inbox.js';
 import { forgetWhatsAppVersion, whatsAppVersion } from './wa-version.js';
 import { newPollSecret, PollMenus, pollValues, type PollMenu, type PollOption } from './poll-menu.js';
 import { commandScope, GroupSettings, isGroupJid, parseGroupState, parseInviteCode, parseOwnerInSilenced, parseTarget, type GroupConfig } from './group-settings.js';
@@ -45,6 +47,9 @@ const AUTH_DIR = process.env.AUTH_DIR || './sessao';
 /** Pedidos pendentes e registro de erros. */
 const DATA_DIR = process.env.DATA_DIR || './dados';
 const QR_PORT = Number(process.env.QR_PORT || 3999);
+/** Entrada local (extensão do navegador ou script neste computador manda figurinha pronta para o dono). Desligada por padrão. */
+const LOCAL_INBOX = process.env.LOCAL_INBOX === 'true';
+const LOCAL_INBOX_PORT = Number(process.env.LOCAL_INBOX_PORT || 3998);
 const numberList = (value: string | undefined) => (value ?? '').split(/[,;\s]+/).filter(n => /\d/.test(n));
 /** Números (DDI+DDD+número, só dígitos) que podem usar o bot. Vazio = qualquer pessoa. */
 const ALLOWED_LIST = numberList(process.env.ALLOWED_NUMBERS);
@@ -52,6 +57,8 @@ const ALLOWED = new Set(ALLOWED_LIST.flatMap(phoneVariants));
 /** Quem pode usar os comandos de dono (!atualizar, !erros), além do próprio número do bot. */
 const ADMIN_LIST = numberList(process.env.ADMIN_NUMBERS);
 const ADMIN = new Set(ADMIN_LIST.flatMap(phoneVariants));
+/** Para quem a entrada local manda as figurinhas: LOCAL_INBOX_TO, ou o 1º do ADMIN_NUMBERS, ou o próprio número do bot. */
+const LOCAL_INBOX_TO = numberList(process.env.LOCAL_INBOX_TO)[0] ?? ADMIN_LIST[0];
 /** Atualização automática: ligada, a não ser que AUTO_UPDATE=false (ou "!atualizar off"). */
 let autoUpdate = process.env.AUTO_UPDATE !== 'false';
 /** Pausa de quem faz flood (pessoa ou grupo inteiro), em minutos. 0 = sem pausa (só o limite por minuto). */
@@ -857,6 +864,7 @@ const WINDOW_HELP = [
   '*grupos*             todos os grupos do bot · *grupos novos ativos / silenciados*',
   '                     *grupos dono calado / responde* (você nos grupos silenciados)',
   '*privado on / off*   liga ou desliga as conversas privadas',
+  '*entrada*            senha e endereço da entrada local (extensão do navegador)',
   '*limpar*             limpa a tela',
   '*sair*               desliga o bot (o mesmo que Ctrl + C)',
 ].join('\n');
@@ -872,6 +880,7 @@ function statusText(): string {
     row('Quem usa', `${ALLOWED.size ? `${ALLOWED_LIST.length} número(s) do ALLOWED_NUMBERS` : 'qualquer pessoa'}` +
       `${ADMIN.size ? ` · ${ADMIN_LIST.length} dono(s) no ADMIN_NUMBERS` : ''}`),
     row('Onde', groups.summary()),
+    row('Entrada local', LOCAL_INBOX ? `ligada em http://127.0.0.1:${LOCAL_INBOX_PORT} (digite entrada)` : 'desligada (LOCAL_INBOX=true liga)'),
     row('Atualização', autoUpdate ? 'automática (ao abrir e a cada 6 h)' : 'desligada (digite atualizar para instalar)'),
     row('Versão', `${VERSION} · Node ${process.versions.node} · FFmpeg ${FFMPEG_VERSION ?? 'não encontrado'}`),
     row('Pendentes', `${pending.size} pedido(s) salvos em ${DATA_DIR}${DEBUG ? ' · log detalhado ligado' : ''}`),
@@ -902,6 +911,8 @@ function listenTerminal(): void {
       const action = parseUpdateAction(`!atualizar ${arg ?? ''}`);
       if (!action) log.info('use: atualizar · atualizar off · atualizar on');
       else updateAction(action, async message => log.update(message.replace(/\*/g, ''))).catch(error => logError('falha ao atualizar', error, technicalText(error)));
+    } else if (name === 'entrada') {
+      log.block(localInboxText());
     } else if (name === 'grupos' || name === 'privado') {
       terminalGroupCommand(name, arg, line).catch(error => logError('falha nos grupos', error, technicalText(error)));
     } else log.info(`não conheço "${name}"`, 'digite ajuda para ver os comandos');
@@ -1635,6 +1646,150 @@ async function showPairingCode(current: WASocket): Promise<boolean> {
   }
 }
 
+// ---------------------------------------------------------------- entrada local (figurinha pronta vinda deste computador)
+
+let inboxToken = '';
+let inboxJid: string | undefined;
+
+/** Conversa que recebe as figurinhas da entrada local (o número certo no WhatsApp, com ou sem o 9). */
+async function localInboxTarget(): Promise<string> {
+  if (inboxJid) return inboxJid;
+  const own = jidNormalizedUser(socket.user?.id ?? '');
+  if (!LOCAL_INBOX_TO) return own;
+  const found = (await socket.onWhatsApp(...phoneVariants(LOCAL_INBOX_TO)).catch(() => undefined))?.find(r => r.exists);
+  inboxJid = found?.jid ?? own;
+  if (!found) log.warn('entrada local', `o número ${LOCAL_INBOX_TO.slice(0, 4)}… não foi achado no WhatsApp; mando para o próprio número do bot`);
+  return inboxJid;
+}
+
+/** Figurinha pronta (WebP + som opcional) → WhatsApp do dono, com o nome do pacote. */
+async function sendInboxSticker(input: InboxSticker): Promise<InboxResult> {
+  let info: ReturnType<typeof inspectWebp>;
+  try { info = inspectWebp(input.webp); }
+  catch { throw new InboxError('Não consegui ler essa figurinha (WebP inválido).'); }
+  if (info.width > 512 || info.height > 512) throw new InboxError('A figurinha passa de 512×512.');
+  // Parada grande demais (sem som): comprime de novo. Animada grande demais: recusa (recomprimir estraga a animação).
+  if (!info.animated && !input.audio && input.webp.length > MAX_STATIC_BYTES) {
+    input = { ...input, webp: (await createStaticSticker(input.webp, 'inteiro')).sticker };
+  }
+  const limit = input.audio ? MAX_SOUND_BYTES : info.animated ? MAX_ANIMATED_BYTES : MAX_STATIC_BYTES;
+  if (input.webp.length > limit) throw new InboxError(`A figurinha tem ${Math.round(input.webp.length / 1024)} KB; o WhatsApp aceita até ${Math.round(limit / 1024)} KB.`);
+  let emojis: string[] | undefined;
+  try { const old = readStickerMetadata(input.webp)?.emojis; if (Array.isArray(old)) emojis = old.filter((e): e is string => typeof e === 'string'); }
+  catch { /* sem metadados */ }
+  const sticker = addStickerMetadata(input.webp, { packName: input.pack ?? STICKER_META.packName, publisher: input.publisher ?? STICKER_META.publisher, emojis });
+  const to = await localInboxTarget();
+  const started = performance.now();
+  let withSound = false;
+  if (input.audio) {
+    try {
+      const { audio, durationMs } = await normalizeStickerAudio(input.audio);
+      // Figurinha parada com som: vira animada com a duração do som (a figurinha com som é sempre animada).
+      const visual = info.animated ? sticker : addStickerMetadata(await stillToAnimated(input.webp, durationMs),
+        { packName: input.pack ?? STICKER_META.packName, publisher: input.publisher ?? STICKER_META.publisher, emojis });
+      if (visual.length > MAX_SOUND_BYTES) throw new InboxError('A figurinha com som passou de 1 MB.');
+      const sent = await retryOnce(async () => { await pacer.wait(); return sendSoundSticker(socket, to, { sticker: visual, audio, durationMs: Math.max(info.durationMs, durationMs) }); }, 'Envio com som');
+      soundMemory.remember(sent.id, sent.audio);
+      withSound = true;
+    } catch (error) {
+      reportError(error, 'entrada local (som)', { silent: true });
+      log.warn('entrada local', `o som não foi aceito, mando sem som · ${technicalText(error)}`);
+    }
+  }
+  if (!withSound) await retryOnce(() => send(to, { sticker, isAnimated: info.animated, width: 512, height: 512 }), 'Envio da figurinha');
+  stats.stickers++;
+  log.ok('entrada local mandou uma figurinha', `${withSound ? 'com som' : 'sem som'} · ${seconds(performance.now() - started)}`);
+  return { withSound, to: maskedNumber(to) };
+}
+
+const maskedNumber = (jid: string) => jid.split('@')[0]!.replace(/\d(?=\d{4})/g, '•');
+const STILL_TYPE = /^image\/(png|jpe?g|bmp|tiff?|heic|heif|avif)$/;
+const STILL_EXT = /\.(png|jpe?g|bmp|tiff?|heic|heif|avif)$/i;
+
+/**
+ * Arquivo arrastado na página da entrada local → figurinha: foto vira parada; GIF e vídeo viram animada, com som
+ * quando o vídeo tem (até 30 s; o resto é cortado). WebP que já é figurinha vai como está.
+ */
+async function sendInboxFile(file: InboxFile): Promise<InboxResult> {
+  try {
+    if (isWebp(file.data)) {
+      let info: ReturnType<typeof inspectWebp> | undefined;
+      try { info = inspectWebp(file.data); } catch { /* lido abaixo pelo FFmpeg */ }
+      const fits = info && info.width <= 512 && info.height <= 512 && file.data.length <= (info.animated ? MAX_ANIMATED_BYTES : MAX_STATIC_BYTES * 4);
+      if (fits) return await sendInboxSticker({ webp: file.data });
+      if (info && !info.animated) return await sendInboxStill(file);
+    }
+    if (STILL_TYPE.test(file.type) || STILL_EXT.test(file.name)) return await sendInboxStill(file);
+    return await sendInboxMoving(file);
+  } catch (error) {
+    if (error instanceof ConversionError) throw new InboxError(error.message);
+    throw error;
+  }
+}
+
+async function sendInboxStill(file: InboxFile): Promise<InboxResult> {
+  const started = performance.now();
+  const result = await createStaticSticker(file.data, file.fit, STICKER_META);
+  const to = await localInboxTarget();
+  await retryOnce(() => send(to, { sticker: result.sticker, isAnimated: false, width: 512, height: 512 }), 'Envio da figurinha');
+  stats.stickers++;
+  log.ok('entrada local: arquivo virou figurinha', `parada · ${seconds(performance.now() - started)}`);
+  return { withSound: false, to: maskedNumber(to) };
+}
+
+async function sendInboxMoving(file: InboxFile): Promise<InboxResult> {
+  const started = performance.now();
+  const result = await createAnimatedSticker(file.data, { fit: file.fit, withAudio: true, maxSeconds: MAX_SOUND_SECONDS, meta: STICKER_META });
+  const to = await localInboxTarget();
+  let withSound = false;
+  let notice: string | undefined;
+  if (result.audio && !result.audioSilent) {
+    try {
+      const sent = await retryOnce(async () => { await pacer.wait(); return sendSoundSticker(socket, to, { sticker: result.sticker, audio: result.audio!, durationMs: result.durationMs }); }, 'Envio com som');
+      soundMemory.remember(sent.id, sent.audio);
+      withSound = true;
+    } catch (error) {
+      reportError(error, 'entrada local (som)', { silent: true });
+      notice = 'o WhatsApp recusou a versão com som';
+    }
+  } else if (result.hasAudio && result.audioSilent) notice = 'o áudio está mudo';
+  if (!withSound) {
+    // A versão feita para ir com som pode passar dos limites da figurinha comum (500 KB, 10 s): refaz sem som.
+    const plain = result.soundOnly ? await createAnimatedSticker(file.data, { fit: file.fit, maxSeconds: MAX_SECONDS, meta: STICKER_META }) : result;
+    await retryOnce(() => send(to, { sticker: plain.sticker, isAnimated: plain.animated, width: 512, height: 512 }), 'Envio da figurinha');
+  }
+  if (result.trimmed) notice = [notice, `usei só os primeiros ${Math.round(result.durationMs / 1000)} s`].filter(Boolean).join(' · ');
+  stats.stickers++;
+  log.ok('entrada local: arquivo virou figurinha', `${withSound ? 'com som' : 'sem som'} · ${seconds(performance.now() - started)}`);
+  return { withSound, to: maskedNumber(to), notice };
+}
+
+function startInbox(): void {
+  if (!LOCAL_INBOX) return;
+  inboxToken = loadOrCreateToken(DATA_DIR);
+  const server = startLocalInbox({
+    port: LOCAL_INBOX_PORT, token: inboxToken, online: () => online, handle: sendInboxSticker,
+    handleFile: sendInboxFile, maxFileBytes: MAX_INPUT_BYTES,
+    onError: error => { reportError(error, 'entrada local'); },
+  });
+  server.on('error', error => log.warn(`a entrada local (porta ${LOCAL_INBOX_PORT}) não abriu`, `${error.message} · mude LOCAL_INBOX_PORT no .env`));
+  server.on('listening', () => log.info('mandar figurinhas do computador', `abra http://localhost:${LOCAL_INBOX_PORT}`));
+}
+
+/** "entrada" na janela: a página para arrastar arquivos, e o endereço e a senha para extensões e programas. */
+function localInboxText(): string {
+  if (!LOCAL_INBOX) return 'Entrada local desligada. Para ligar: LOCAL_INBOX=true no .env e abra o bot de novo.';
+  return [
+    row('Página', `http://localhost:${LOCAL_INBOX_PORT}  (arraste fotos, vídeos e figurinhas)`),
+    row('Endereço', `http://127.0.0.1:${LOCAL_INBOX_PORT}  (para extensões e programas)`),
+    row('Senha', inboxToken),
+    row('Manda para', LOCAL_INBOX_TO ? `o número do LOCAL_INBOX_TO/ADMIN_NUMBERS (${LOCAL_INBOX_TO.slice(0, 4)}…)` : 'o próprio número do bot'),
+    '',
+    'A página não pede senha (só abre neste computador). Extensões e programas usam o endereço e a senha.',
+    'Não passe a senha para ninguém.',
+  ].join('\n');
+}
+
 /** Mostra o QR de vinculação: na janela e na página local. */
 function showQr(qr: string): void {
   setQr(qr);
@@ -1797,6 +1952,7 @@ if (problems.length) {
   process.exit(1);
 }
 status(false, 'conectando...');
+startInbox();
 // Figurinha com som recebida: lê o áudio antes que o Baileys o descarte (necessário para o !video).
 installSoundStickerDecoder();
 savedJobs = pending.load();

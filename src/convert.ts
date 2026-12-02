@@ -171,6 +171,42 @@ async function extractAudio(source: string, start: number, seconds: number, outp
   return { audio, silent: raw !== undefined && maxVolume <= SILENCE_DB };
 }
 
+/**
+ * Áudio que veio pronto de fora (entrada local) → o mesmo Ogg/Opus mono 48 kHz das figurinhas do bot,
+ * cortado em MAX_SOUND_SECONDS. Aceita qualquer formato que o FFmpeg leia (ogg, mp3, m4a...).
+ */
+export async function normalizeStickerAudio(input: Buffer): Promise<{ audio: Buffer; durationMs: number }> {
+  return withTempDir(async dir => {
+    const source = join(dir, 'entrada'), output = join(dir, 'som.ogg');
+    await writeFile(source, input);
+    const info = await probe(source);
+    if (!info.hasAudio) throw new ConversionError('O arquivo de som não tem áudio.', 'AUDIO');
+    const seconds = Math.min(MAX_SOUND_SECONDS, info.durationSec ?? MAX_SOUND_SECONDS);
+    const { audio } = await extractAudio(source, 0, seconds, output);
+    return { audio, durationMs: Math.round(seconds * 1000) };
+  });
+}
+
+/**
+ * Figurinha PARADA que tem som (alguns sites fazem assim) → animada com a duração do som, porque a figurinha com
+ * som do WhatsApp é sempre animada. A imagem não muda: os quadros só alternam a transparência de um canto de 2×2
+ * pixels (96% e 100%), senão o codificador junta quadros iguais num só e a figurinha deixa de ser animada.
+ * (Mudar a cor não basta: a compressão com perda apaga a diferença; a transparência é guardada sem perda.)
+ */
+export async function stillToAnimated(webp: Buffer, durationMs: number): Promise<Buffer> {
+  const seconds = Math.min(MAX_SOUND_SECONDS, Math.max(1, durationMs / 1000));
+  return withTempDir(async dir => {
+    const source = join(dir, 'parada.webp'), output = join(dir, 'animada.webp');
+    await writeFile(source, webp);
+    await ffmpeg(['-loglevel', 'error', '-loop', '1', '-framerate', '2', '-t', seconds.toFixed(2), '-i', source,
+      '-vf', `scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=decrease,` +
+        `pad=${STICKER_SIZE}:${STICKER_SIZE}:-1:-1:color=0x00000000,format=rgba,` +
+        `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(eq(mod(N,2),1)*lt(X,2)*lt(Y,2),alpha(X,Y)*0.96,alpha(X,Y))'`,
+      '-c:v', 'libwebp_anim', '-lossless', '0', '-quality', '80', '-compression_level', '4', '-loop', '0', '-f', 'webp', output], 60_000);
+    return readFile(output);
+  });
+}
+
 /** Foto → figurinha estática (WebP 512×512, até 100 KB). */
 export async function createStaticSticker(input: Buffer, fit: FitMode = 'cortar', meta?: StickerMetadata): Promise<StickerResult> {
   checkInput(input);

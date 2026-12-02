@@ -65,6 +65,7 @@ O bot roda no seu computador ou servidor, conectado a um número de WhatsApp com
 - 🛡️ **Anti-flood**: limite de pedidos por pessoa e por grupo, e ritmo seguro de envio para o número não ser bloqueado.
 - ♻️ **Aguenta quedas**: se a internet cair, reconecta sozinho e responde o que chegou enquanto estava fora (até 3 h). Se o bot cair, reabre sozinho e retoma os pedidos que ficaram pela metade.
 - 🔒 **Privado**: a conversão é local, com FFmpeg, e os vídeos não passam por serviços de conversão. Links são baixados da própria plataforma (no TikTok, uma das fontes de reserva usa o site SSSTik).
+- 💻 **Do computador para o WhatsApp**: arraste fotos, GIFs e vídeos numa página do próprio computador e as figurinhas (com som) chegam no seu WhatsApp ([veja como](#mandar-figurinhas-do-computador)).
 - 🙂 Também faz figurinhas comuns (sem som) de foto, vídeo e GIF.
 
 ## Comandos
@@ -206,7 +207,23 @@ FIGURINHAS COM SOM  v9d39d37
 ›
 ```
 
-No `›` dá para digitar: `status` (conexão, fila, versão, contagem), `atualizar`, `atualizar off`/`on`, `erros`, `erros <ref>`, `grupos` (todos os grupos do bot), `grupos novos ativos`/`silenciados`, `privado on`/`off`, `limpar`, `ajuda` e `sair`. Os números de quem usou aparecem só na janela; o registro de erros em `dados/` não guarda telefones.
+No `›` dá para digitar: `status` (conexão, fila, versão, contagem), `atualizar`, `atualizar off`/`on`, `erros`, `erros <ref>`, `grupos` (todos os grupos do bot), `grupos novos ativos`/`silenciados`, `privado on`/`off`, `entrada`, `limpar`, `ajuda` e `sair`. Os números de quem usou aparecem só na janela; o registro de erros em `dados/` não guarda telefones.
+
+### Mandar figurinhas do computador
+
+Tem uma foto, um GIF ou um vídeo **no computador** e quer a figurinha no WhatsApp, sem passar o arquivo para o celular? Ponha `LOCAL_INBOX=true` no `.env`, abra o bot de novo e abra **http://localhost:3998** no navegador. É só **arrastar os arquivos** para a página: o bot faz as figurinhas e manda no WhatsApp de quem cuida dele (o 1º número do `ADMIN_NUMBERS`, ou o próprio número do bot).
+
+- **Foto** vira figurinha parada; **GIF e vídeo** viram animada, **com som** quando o vídeo tem (até 30 s; o resto é cortado). A caixa "Imagem inteira" mantém a imagem toda com bordas, em vez de cortar o centro.
+- **Figurinha `.webp` pronta** vai como está. Para ela ir **com som**, solte junto o arquivo de som de **mesmo nome** (`gato.webp` + `gato.ogg`; também MP3, M4A, WAV). Figurinha parada com som vira animada com a duração do som, porque a figurinha com som do WhatsApp é sempre animada.
+- A página só abre **neste computador** (`127.0.0.1`); outros aparelhos da rede e sites da internet são recusados. Os arquivos não saem do computador, a não ser para o WhatsApp.
+- Digite `entrada` na janela do bot para ver o endereço.
+
+**Para programadores:** extensões do navegador e scripts também podem usar a entrada, com a senha que o bot cria na primeira vez (`dados/entrada-local.token`; `entrada` na janela mostra). Mande `Authorization: Bearer <senha>`:
+- `POST /figurinha` com JSON `{ "webp": "<base64>", "audio": "<base64, opcional>", "pacote": "opcional", "autor": "opcional" }` para figurinha pronta;
+- `POST /arquivo` com o próprio arquivo no corpo (cabeçalho `x-nome` com o nome; `?ajuste=inteiro` opcional) para foto, GIF ou vídeo;
+- `GET /estado` confere a senha e se o bot está conectado. Só aceita Origin de extensão (`chrome-extension://`, `moz-extension://`) ou nenhum.
+
+Os limites são os do WhatsApp: até 512×512, 1 MB com som, 500 KB animada sem som, 100 KB parada (a parada maior é comprimida de novo); arquivo de até 16 MB.
 
 ## Grupos e privado
 
@@ -325,6 +342,9 @@ Quem cuida do bot manda `!erros` para ver os últimos erros, ou `!erros 3f9a1c` 
 | `STICKER_PUBLISHER` | vazio | Autor mostrado ao lado do nome. |
 | `AUTH_DIR` | `./sessao` | Onde a sessão do WhatsApp é salva. |
 | `QR_PORT` | `3999` | Porta da página local do QR. |
+| `LOCAL_INBOX` | `false` | `true` liga a página para [mandar figurinhas do computador](#mandar-figurinhas-do-computador). |
+| `LOCAL_INBOX_PORT` | `3998` | Porta dessa página (só `127.0.0.1`). |
+| `LOCAL_INBOX_TO` | vazio | Número que recebe as figurinhas feitas por ela. Vazio: o 1º do `ADMIN_NUMBERS`, ou o próprio número do bot. |
 | `MAX_PENDING` | `20` | Pedidos na fila no total (fazendo + esperando). |
 | `MAX_PARALLEL` | automático | Figurinhas ao mesmo tempo (1, 2 ou 3 conforme os núcleos; 1 no Termux). |
 | `MAX_MESSAGE_AGE_MINUTES` | `180` | Ao voltar de uma queda, responde pedidos de até tantos minutos atrás. |

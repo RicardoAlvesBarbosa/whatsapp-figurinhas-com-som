@@ -18,9 +18,10 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { INBOX_PAGE } from './inbox-page.js';
+import { MAX_SECONDS, MAX_SOUND_SECONDS } from './convert.js';
 
 export type InboxSticker = { webp: Buffer; audio?: Buffer; pack?: string; publisher?: string };
-export type InboxFile = { data: Buffer; name: string; type: string; fit: 'cortar' | 'inteiro'; target?: string; withoutSound?: boolean };
+export type InboxFile = { data: Buffer; name: string; type: string; fit: 'cortar' | 'inteiro'; target?: string; withoutSound?: boolean; creator?: string; startSeconds?: number; maxSeconds?: number; customClip?: boolean };
 export type InboxResult = { withSound: boolean; to: string; notice?: string };
 export type InboxHandler = (sticker: InboxSticker) => Promise<InboxResult>;
 export type InboxFileHandler = (file: InboxFile) => Promise<InboxResult>;
@@ -184,6 +185,7 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
       if (!options.online()) throw new InboxError('O bot ainda não está conectado ao WhatsApp. Tente de novo em instantes.', 503);
       let result: InboxResult;
       if (path === '/figurinha') {
+        if (options.panel) throw new InboxError('Use o formulário de geração de figurinhas.', 404);
         const raw = await readBody(req, MAX_BODY_BYTES);
         let json: unknown;
         try { json = JSON.parse(raw.toString('utf8')); } catch { throw new InboxError('O corpo precisa ser JSON.'); }
@@ -197,9 +199,25 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
         const fit = new URL(req.url ?? '/', 'http://x').searchParams.get('ajuste') === 'inteiro' ? 'inteiro' : 'cortar';
         const params = new URL(req.url ?? '/', 'http://x').searchParams;
         const target = options.panel ? params.get('destino') ?? undefined : undefined;
-        if (target && (!samePage(req.headers, options.port) || !selfOrigins(options.port).includes(req.headers.origin ?? ''))) throw new InboxError('Origem inválida.', 403);
-        if (target !== undefined && target !== 'self' && !/^\d{8,15}$/.test(target)) throw new InboxError('Informe um número de WhatsApp com DDI e DDD.');
-        const file: InboxFile = { data, name, target, withoutSound: !!options.panel && params.get('som') === 'off', type: String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase(), fit };
+        const withoutSound = !!options.panel && params.get('som') === 'off';
+        let creator: string | undefined, startSeconds: number | undefined, maxSeconds: number | undefined, customClip = false;
+        if (options.panel) {
+          if (!samePage(req.headers, options.port) || !selfOrigins(options.port).includes(req.headers.origin ?? '')) throw new InboxError('Origem inválida.', 403);
+          if (!target || !/^\d{8,15}$/.test(target)) throw new InboxError('Informe um número de WhatsApp com DDI e DDD.');
+          try { creator = decodeURIComponent(String(req.headers['x-criador'] ?? '')).replace(/[\u0000-\u001f\u007f]/g, '').trim(); } catch { throw new InboxError('Nome inválido.'); }
+          if (!creator || creator.length > 50) throw new InboxError('Informe seu nome (até 50 caracteres).');
+          const cut = params.get('corte') ?? 'first';
+          if (cut === 'first') { startSeconds = 0; maxSeconds = MAX_SECONDS; }
+          else if (cut === 'custom') {
+            const from = params.get('inicio'), to = params.get('fim');
+            if (!from?.trim() || !to?.trim()) throw new InboxError('Informe início e fim do trecho.');
+            const a = Number(from), z = Number(to), duration = z - a;
+            const limit = withoutSound ? MAX_SECONDS : MAX_SOUND_SECONDS;
+            if (!Number.isFinite(a) || !Number.isFinite(z) || a < 0 || duration < 0.2 - 1e-9 || duration > limit + 1e-9) throw new InboxError('Escolha um trecho válido de até ' + limit + ' segundos.');
+            startSeconds = a; maxSeconds = Math.min(limit, Math.max(0.2, duration)); customClip = true;
+          } else throw new InboxError('Opção de corte inválida.');
+        }
+        const file: InboxFile = { data, name, target, withoutSound, creator, startSeconds, maxSeconds, customClip, type: String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase(), fit };
         result = await inOrder(() => options.handleFile(file));
       }
       reply(200, { ok: true, comSom: result.withSound, para: result.to, ...(result.notice ? { aviso: result.notice } : {}) });

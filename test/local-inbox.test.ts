@@ -159,13 +159,25 @@ test('painel simplificado: status e envio individual, sem rotas administrativas 
       assert.equal((await fetch(url + path, { headers })).status, 404);
       assert.equal((await fetch(url + path, { method: 'POST', headers, body: '{}' })).status, 404);
     }
-    const upload = (destino: string) => fetch(url + '/arquivo?som=off&destino=' + encodeURIComponent(destino), {
-      method: 'POST', headers: { origin: url, 'content-type': 'video/mp4' }, body: Buffer.from('teste'),
+    const upload = (destino: string, creator = 'João', extra = '') => fetch(url + '/arquivo?som=off&destino=' + encodeURIComponent(destino) + extra, {
+      method: 'POST', headers: { origin: url, 'content-type': 'video/mp4', 'x-criador': encodeURIComponent(creator) }, body: Buffer.from('teste'),
     });
     assert.equal((await upload('12345@g.us')).status, 400);
+    assert.equal((await upload('self')).status, 400);
+    assert.equal((await upload('')).status, 400);
+    assert.equal((await upload('5519999999999', '  ')).status, 400);
+    assert.equal((await upload('5519999999999', 'João', '&corte=custom&inicio=10&fim=5')).status, 400);
+    assert.equal((await upload('5519999999999', 'João', '&corte=custom&inicio=0&fim=11')).status, 400);
     assert.equal(seen.length, 0);
     assert.equal((await upload('5519999999999')).status, 200);
     assert.equal(seen[0]?.target, '5519999999999');
+    assert.equal(seen[0]?.creator, 'João');
     assert.equal(seen[0]?.withoutSound, true);
+    assert.equal(seen[0]?.startSeconds, 0);
+    assert.equal(seen[0]?.maxSeconds, 10);
+    assert.equal((await upload('5519999999999', 'João', '&corte=custom&inicio=12&fim=18.5')).status, 200);
+    assert.equal(seen[1]?.startSeconds, 12);
+    assert.equal(seen[1]?.maxSeconds, 6.5);
+    assert.equal(seen[1]?.customClip, true);
   } finally { server.close(); }
 });

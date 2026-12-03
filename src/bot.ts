@@ -1720,7 +1720,11 @@ async function sendInboxFile(file: InboxFile): Promise<InboxResult> {
       let info: ReturnType<typeof inspectWebp> | undefined;
       try { info = inspectWebp(file.data); } catch { /* lido abaixo pelo FFmpeg */ }
       const fits = info && info.width <= 512 && info.height <= 512 && file.data.length <= (info.animated ? MAX_ANIMATED_BYTES : MAX_STATIC_BYTES * 4);
-      if (fits) return await sendInboxSticker({ webp: file.data }, file.target);
+      if (info?.animated && file.customClip) return await sendInboxMoving(file);
+      if (fits && (!info?.animated || file.maxSeconds === undefined || info.durationMs <= file.maxSeconds * 1000)) {
+        if (file.customClip && !info?.animated) throw new InboxError('Escolha um vídeo ou GIF para cortar.');
+        return await sendInboxSticker({ webp: file.data, pack: file.creator ? 'Criada por ' + file.creator : undefined, publisher: file.creator ? '' : undefined }, file.target);
+      }
       if (info && !info.animated) return await sendInboxStill(file);
     }
     if (STILL_TYPE.test(file.type) || STILL_EXT.test(file.name)) return await sendInboxStill(file);
@@ -1733,7 +1737,9 @@ async function sendInboxFile(file: InboxFile): Promise<InboxResult> {
 
 async function sendInboxStill(file: InboxFile): Promise<InboxResult> {
   const started = performance.now();
-  const result = await createStaticSticker(file.data, file.fit, STICKER_META);
+  if (file.customClip) throw new InboxError('Escolha um vídeo ou GIF para cortar.');
+  const meta = file.creator ? { packName: 'Criada por ' + file.creator, publisher: '' } : STICKER_META;
+  const result = await createStaticSticker(file.data, file.fit, meta);
   const to = file.target ? await panelTarget(file.target) : await localInboxTarget();
   await retryOnce(() => send(to, { sticker: result.sticker, isAnimated: false, width: 512, height: 512 }), 'Envio da figurinha');
   stats.stickers++;
@@ -1744,7 +1750,9 @@ async function sendInboxStill(file: InboxFile): Promise<InboxResult> {
 async function sendInboxMoving(file: InboxFile): Promise<InboxResult> {
   const started = performance.now();
   const to = file.target ? await panelTarget(file.target) : await localInboxTarget();
-  const result = await createAnimatedSticker(file.data, { fit: file.fit, withAudio: !file.withoutSound, maxSeconds: file.withoutSound ? MAX_SECONDS : MAX_SOUND_SECONDS, meta: STICKER_META });
+  const meta = file.creator ? { packName: 'Criada por ' + file.creator, publisher: '' } : STICKER_META;
+  const maxSeconds = file.maxSeconds ?? (file.withoutSound ? MAX_SECONDS : MAX_SOUND_SECONDS);
+  const result = await createAnimatedSticker(file.data, { fit: file.fit, withAudio: !file.withoutSound, startSeconds: file.startSeconds, maxSeconds, meta });
   let withSound = false;
   let notice: string | undefined;
   if (result.audio && !result.audioSilent) {
@@ -1759,10 +1767,15 @@ async function sendInboxMoving(file: InboxFile): Promise<InboxResult> {
   } else if (result.hasAudio && result.audioSilent) notice = 'o áudio está mudo';
   if (!withSound) {
     // A versão feita para ir com som pode passar dos limites da figurinha comum (500 KB, 10 s): refaz sem som.
-    const plain = result.soundOnly ? await createAnimatedSticker(file.data, { fit: file.fit, maxSeconds: MAX_SECONDS, meta: STICKER_META }) : result;
+    const plain = result.soundOnly ? await createAnimatedSticker(file.data, { fit: file.fit, startSeconds: file.startSeconds, maxSeconds: Math.min(MAX_SECONDS, maxSeconds), meta }) : result;
+    if (file.customClip && (plain.clipSeconds ?? 0) + 0.05 < (result.clipSeconds ?? 0)) notice = [notice, 'sem som, o trecho foi limitado a 10 segundos'].filter(Boolean).join(' · ');
     await retryOnce(() => send(to, { sticker: plain.sticker, isAnimated: plain.animated, width: 512, height: 512 }), 'Envio da figurinha');
   }
-  if (result.trimmed) notice = [notice, `usei só os primeiros ${Math.round(result.durationMs / 1000)} s`].filter(Boolean).join(' · ');
+  if (file.customClip || result.trimmed || (file.maxSeconds !== undefined && (result.clipSeconds ?? 0) + 0.05 < file.maxSeconds)) {
+    const from = result.startSeconds ?? 0;
+    const duration = withSound ? (result.clipSeconds ?? result.durationMs / 1000) : Math.min(MAX_SECONDS, result.clipSeconds ?? result.durationMs / 1000);
+    notice = [notice, `trecho de ${Number(from.toFixed(2))} a ${Number((from + duration).toFixed(2))} s`].filter(Boolean).join(' · ');
+  }
   stats.stickers++;
   log.ok('entrada local: arquivo virou figurinha', `${withSound ? 'com som' : 'sem som'} · ${seconds(performance.now() - started)}`);
   return { withSound, to: maskedNumber(to), notice };
@@ -1770,7 +1783,6 @@ async function sendInboxMoving(file: InboxFile): Promise<InboxResult> {
 
 async function panelTarget(target: string): Promise<string> {
   if (!online) throw new InboxError('WhatsApp desconectado.', 503);
-  if (target === 'self') return jidNormalizedUser(socket.user?.id ?? '');
   if (!/^\d{8,15}$/.test(target)) throw new InboxError('Informe o telefone com DDI e DDD.');
   const found = (await socket.onWhatsApp(target))?.find(x => x.exists);
   if (!found) throw new InboxError('Número não encontrado no WhatsApp.');

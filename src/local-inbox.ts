@@ -157,7 +157,7 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
     };
     if (checkCaller(req.headers, options.port)) { reply(403, { ok: false, erro: 'Só este computador pode usar a entrada local.' }); return; }
     if (req.method === 'OPTIONS') { res.writeHead(204, cors); res.end(); return; }
-    const path = (req.url ?? '').split('?')[0];
+    const path = (req.url ?? '').split('?')[0] ?? '';
     if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',

@@ -181,3 +181,12 @@ test('painel simplificado: status e envio individual, sem rotas administrativas 
     assert.equal(seen[1]?.customClip, true);
   } finally { server.close(); }
 });
+
+// A prévia publicitária é apenas visual e não deve carregar scripts externos.
+test('painel: seis reservas publicitárias locais e nenhum script AdSense ativo', async () => {
+  const { PANEL_PAGE } = await import('../src/panel-page.js');
+  assert.equal((PANEL_PAGE.match(/data-ad-position=/g) ?? []).length, 6);
+  assert.match(PANEL_PAGE, /get\('anuncios'\)==='1'/);
+  assert.doesNotMatch(PANEL_PAGE, /pagead2\.googlesyndication\.com|adsbygoogle|ca-pub-/i);
+  assert.match(PANEL_PAGE, /id="consent" required/);
+});

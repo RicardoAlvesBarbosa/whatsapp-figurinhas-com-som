@@ -78,7 +78,7 @@ for (;;) {
   // Sem .env, o bot usa os padrões (sem o aviso ".env not found" do Node).
   const envFile = existsSync(join(ROOT, '.env')) ? ['--env-file=.env'] : [];
   const code = await run(process.execPath, [...envFile, '--import', 'tsx', 'src/bot.ts'],
-    { env: { ...process.env, BOT_LAUNCHER: '1', BOT_REOPENED: reopened } });
+    { env: { ...process.env, BOT_LAUNCHER: '1', BOT_REOPENED: reopened, ...(process.argv.includes('--web') ? { WEB_PANEL: 'true', AUTO_UPDATE: 'false' } : {}) } });
 
   if (code === RESTART || code === RESTART_INSTALL) {
     install = code === RESTART_INSTALL;

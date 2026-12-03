@@ -1,3 +1,4 @@
+import { PANEL_PAGE } from './panel-page.js';
 import { spawn } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
@@ -48,7 +49,9 @@ const AUTH_DIR = process.env.AUTH_DIR || './sessao';
 const DATA_DIR = process.env.DATA_DIR || './dados';
 const QR_PORT = Number(process.env.QR_PORT || 3999);
 /** Entrada local (extensão do navegador ou script neste computador manda figurinha pronta para o dono). Desligada por padrão. */
-const LOCAL_INBOX = process.env.LOCAL_INBOX === 'true';
+const WEB_PANEL = process.env.WEB_PANEL === 'true';
+const LOCAL_INBOX = WEB_PANEL || process.env.LOCAL_INBOX === 'true';
+let panelPaused = false;
 const LOCAL_INBOX_PORT = Number(process.env.LOCAL_INBOX_PORT || 3998);
 const numberList = (value: string | undefined) => (value ?? '').split(/[,;\s]+/).filter(n => /\d/.test(n));
 /** Números (DDI+DDD+número, só dígitos) que podem usar o bot. Vazio = qualquer pessoa. */
@@ -60,7 +63,7 @@ const ADMIN = new Set(ADMIN_LIST.flatMap(phoneVariants));
 /** Para quem a entrada local manda as figurinhas: LOCAL_INBOX_TO, ou o 1º do ADMIN_NUMBERS, ou o próprio número do bot. */
 const LOCAL_INBOX_TO = numberList(process.env.LOCAL_INBOX_TO)[0] ?? ADMIN_LIST[0];
 /** Atualização automática: ligada, a não ser que AUTO_UPDATE=false (ou "!atualizar off"). */
-let autoUpdate = process.env.AUTO_UPDATE !== 'false';
+let autoUpdate = !WEB_PANEL && process.env.AUTO_UPDATE !== 'false';
 /** Pausa de quem faz flood (pessoa ou grupo inteiro), em minutos. 0 = sem pausa (só o limite por minuto). */
 const FLOOD_PAUSE_MINUTES = Math.max(0, Number(process.env.FLOOD_PAUSE_MINUTES ?? 10) || 0);
 /** Nome mostrado ao tocar na figurinha (metadados EXIF). */
@@ -793,6 +796,7 @@ async function updateAtStartup(): Promise<void> {
  * ligada, instala; desligada, só avisa no terminal que saiu versão nova.
  */
 function scheduleUpdates(): void {
+  if (WEB_PANEL) return;
   if (updateTimer) return;
   const tick = async () => {
     if (updating || stopping) return;
@@ -819,6 +823,7 @@ function scheduleUpdates(): void {
  * `say` recebe o texto com *negrito* do WhatsApp; `mark` põe a reação na mensagem, quando há uma.
  */
 async function updateAction(action: UpdateAction, say: (text: string) => Promise<void>, mark: (emoji: string) => Promise<void> = async () => {}): Promise<void> {
+  if (WEB_PANEL) { await say('Nesta versão, atualize somente pelo Git da sua cópia.'); return; }
   if (action !== 'agora') {
     autoUpdate = action === 'ligar';
     const saved = await saveEnvSetting('AUTO_UPDATE', String(autoUpdate)).then(() => true,
@@ -934,6 +939,7 @@ function logArrival(type: string, message: WAMessage): void {
 }
 
 async function onMessage(message: WAMessage): Promise<void> {
+  if (panelPaused) return;
   if (!message.message || message.key.remoteJid === 'status@broadcast') return;
   const sentAt = Number(message.messageTimestamp ?? 0) * 1000;
   // Ao voltar de uma queda, responde o que chegou nas últimas horas (MAX_MESSAGE_AGE_MINUTES); o resto é velho demais.
@@ -1663,7 +1669,7 @@ async function localInboxTarget(): Promise<string> {
 }
 
 /** Figurinha pronta (WebP + som opcional) → WhatsApp do dono, com o nome do pacote. */
-async function sendInboxSticker(input: InboxSticker): Promise<InboxResult> {
+async function sendInboxSticker(input: InboxSticker, target?: string): Promise<InboxResult> {
   let info: ReturnType<typeof inspectWebp>;
   try { info = inspectWebp(input.webp); }
   catch { throw new InboxError('Não consegui ler essa figurinha (WebP inválido).'); }
@@ -1678,7 +1684,7 @@ async function sendInboxSticker(input: InboxSticker): Promise<InboxResult> {
   try { const old = readStickerMetadata(input.webp)?.emojis; if (Array.isArray(old)) emojis = old.filter((e): e is string => typeof e === 'string'); }
   catch { /* sem metadados */ }
   const sticker = addStickerMetadata(input.webp, { packName: input.pack ?? STICKER_META.packName, publisher: input.publisher ?? STICKER_META.publisher, emojis });
-  const to = await localInboxTarget();
+  const to = target ? await panelTarget(target) : await localInboxTarget();
   const started = performance.now();
   let withSound = false;
   if (input.audio) {
@@ -1716,7 +1722,7 @@ async function sendInboxFile(file: InboxFile): Promise<InboxResult> {
       let info: ReturnType<typeof inspectWebp> | undefined;
       try { info = inspectWebp(file.data); } catch { /* lido abaixo pelo FFmpeg */ }
       const fits = info && info.width <= 512 && info.height <= 512 && file.data.length <= (info.animated ? MAX_ANIMATED_BYTES : MAX_STATIC_BYTES * 4);
-      if (fits) return await sendInboxSticker({ webp: file.data });
+      if (fits) return await sendInboxSticker({ webp: file.data }, file.target);
       if (info && !info.animated) return await sendInboxStill(file);
     }
     if (STILL_TYPE.test(file.type) || STILL_EXT.test(file.name)) return await sendInboxStill(file);
@@ -1730,7 +1736,7 @@ async function sendInboxFile(file: InboxFile): Promise<InboxResult> {
 async function sendInboxStill(file: InboxFile): Promise<InboxResult> {
   const started = performance.now();
   const result = await createStaticSticker(file.data, file.fit, STICKER_META);
-  const to = await localInboxTarget();
+  const to = file.target ? await panelTarget(file.target) : await localInboxTarget();
   await retryOnce(() => send(to, { sticker: result.sticker, isAnimated: false, width: 512, height: 512 }), 'Envio da figurinha');
   stats.stickers++;
   log.ok('entrada local: arquivo virou figurinha', `parada · ${seconds(performance.now() - started)}`);
@@ -1739,8 +1745,8 @@ async function sendInboxStill(file: InboxFile): Promise<InboxResult> {
 
 async function sendInboxMoving(file: InboxFile): Promise<InboxResult> {
   const started = performance.now();
-  const result = await createAnimatedSticker(file.data, { fit: file.fit, withAudio: true, maxSeconds: MAX_SOUND_SECONDS, meta: STICKER_META });
-  const to = await localInboxTarget();
+  const to = file.target ? await panelTarget(file.target) : await localInboxTarget();
+  const result = await createAnimatedSticker(file.data, { fit: file.fit, withAudio: !file.withoutSound, maxSeconds: file.withoutSound ? MAX_SECONDS : MAX_SOUND_SECONDS, meta: STICKER_META });
   let withSound = false;
   let notice: string | undefined;
   if (result.audio && !result.audioSilent) {
@@ -1764,12 +1770,55 @@ async function sendInboxMoving(file: InboxFile): Promise<InboxResult> {
   return { withSound, to: maskedNumber(to), notice };
 }
 
+async function panelTarget(target: string): Promise<string> {
+  if (!online) throw new InboxError('WhatsApp desconectado.', 503);
+  if (target === 'self') return jidNormalizedUser(socket.user?.id ?? '');
+  if (/^[0-9-]+@g\.us$/.test(target)) {
+    const meta = await groupMetadata(target);
+    if (!meta) throw new InboxError('Grupo indisponível.');
+    return target;
+  }
+  if (!/^\d{8,15}$/.test(target)) throw new InboxError('Informe o telefone com DDI ou selecione um grupo.');
+  const found = (await socket.onWhatsApp(target))?.find(x => x.exists);
+  if (!found) throw new InboxError('Número não encontrado no WhatsApp.');
+  return found.jid;
+}
+
+async function panelAction(path: string, raw: unknown): Promise<object> {
+  const body = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+  if (path === '/painel/status') return { online, paused: panelPaused, stickers: stats.stickers, failures: stats.failures, running: queue.runningCount, waiting: queue.waitingCount, qrPort: QR_PORT, since: stats.since };
+  if (path === '/painel/pausa') {
+    if (typeof body.paused !== 'boolean') throw new InboxError('Estado inválido.');
+    panelPaused = body.paused;
+    return { paused: panelPaused };
+  }
+  if (!online) throw new InboxError('WhatsApp desconectado.', 503);
+  if (path === '/painel/grupos') {
+    return { groups: (await allGroups()).map(g => ({ id: g.id, name: g.subject, state: groups.get(g.id).state })) };
+  }
+  if (path === '/painel/grupo') {
+    if (typeof body.id !== 'string' || !isGroupJid(body.id) || !['ativo','silenciado'].includes(String(body.state))) throw new InboxError('Grupo ou estado inválido.');
+    await panelTarget(body.id);
+    groups.update(body.id, { state: body.state as GroupConfig['state'] });
+    return {};
+  }
+  if (path === '/painel/mensagem') {
+    if (typeof body.target !== 'string' || typeof body.text !== 'string' || !body.text.trim() || body.text.length > 4000) throw new InboxError('Mensagem inválida (até 4000 caracteres).');
+    const to = await panelTarget(body.target);
+    const sent = await send(to, { text: body.text });
+    if (!sent) throw new InboxError('Envio não confirmado.', 502);
+    return {};
+  }
+  throw new InboxError('Rota inexistente.', 404);
+}
+
 function startInbox(): void {
   if (!LOCAL_INBOX) return;
   inboxToken = loadOrCreateToken(DATA_DIR);
   const server = startLocalInbox({
     port: LOCAL_INBOX_PORT, token: inboxToken, online: () => online, handle: sendInboxSticker,
     handleFile: sendInboxFile, maxFileBytes: MAX_INPUT_BYTES,
+    ...(WEB_PANEL ? { panelPage: PANEL_PAGE, panel: panelAction } : {}),
     onError: error => { reportError(error, 'entrada local'); },
   });
   server.on('error', error => log.warn(`a entrada local (porta ${LOCAL_INBOX_PORT}) não abriu`, `${error.message} · mude LOCAL_INBOX_PORT no .env`));

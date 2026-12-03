@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import { INBOX_PAGE } from './inbox-page.js';
 
 export type InboxSticker = { webp: Buffer; audio?: Buffer; pack?: string; publisher?: string };
-export type InboxFile = { data: Buffer; name: string; type: string; fit: 'cortar' | 'inteiro' };
+export type InboxFile = { data: Buffer; name: string; type: string; fit: 'cortar' | 'inteiro'; target?: string; withoutSound?: boolean };
 export type InboxResult = { withSound: boolean; to: string; notice?: string };
 export type InboxHandler = (sticker: InboxSticker) => Promise<InboxResult>;
 export type InboxFileHandler = (file: InboxFile) => Promise<InboxResult>;
@@ -127,13 +127,18 @@ export type LocalInboxOptions = {
   /** Maior arquivo aceito em /arquivo. */
   maxFileBytes: number;
   onError?: (error: unknown) => void;
+  panelPage?: string;
+  panel?: (path: string, body: unknown) => Promise<object>;
 };
 
 /** Liga a entrada local. Um pedido por vez (as figurinhas saem na ordem em que chegaram). */
 export function startLocalInbox(options: LocalInboxOptions): Server {
   let chain: Promise<unknown> = Promise.resolve();
+  let queued = 0;
   const inOrder = <T>(work: () => Promise<T>): Promise<T> => {
-    const job = chain.then(work);
+    if (queued >= 5) throw new InboxError('Fila local cheia. Tente novamente.', 429);
+    queued++;
+    const job = chain.then(work).finally(() => { queued--; });
     chain = job.catch(() => {});
     return job;
   };
@@ -160,7 +165,7 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
         'content-security-policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
         'x-frame-options': 'DENY',
       });
-      res.end(INBOX_PAGE);
+      res.end(options.panelPage ?? INBOX_PAGE);
       return;
     }
     if (!samePage(req.headers, options.port) && !sameToken(bearer(req.headers), options.token)) {
@@ -169,6 +174,15 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
     }
     if (req.method === 'GET' && path === '/estado') { reply(200, { ok: true, online: options.online() }); return; }
     try {
+      if (options.panel && path.startsWith('/painel/')) {
+        if (!samePage(req.headers, options.port)) throw new InboxError('Acesso apenas pelo painel local.', 403);
+        const readOnly = path === '/painel/status' || path === '/painel/grupos';
+        if (req.method !== (readOnly ? 'GET' : 'POST')) throw new InboxError('Método inválido.', 405);
+        if (!readOnly && !selfOrigins(options.port).includes(req.headers.origin ?? '')) throw new InboxError('Origem inválida.', 403);
+        let body: unknown = null;
+        if (!readOnly) { try { body = JSON.parse((await readBody(req, 16384)).toString('utf8')); } catch { throw new InboxError('JSON inválido.'); } }
+        reply(200, { ok: true, ...await options.panel(path, body) }); return;
+      }
       if (req.method !== 'POST' || (path !== '/figurinha' && path !== '/arquivo')) throw new InboxError('Use POST /figurinha ou POST /arquivo.', 404);
       if (!options.online()) throw new InboxError('O bot ainda não está conectado ao WhatsApp. Tente de novo em instantes.', 503);
       let result: InboxResult;
@@ -184,7 +198,10 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
         let name = 'arquivo';
         try { name = decodeURIComponent(String(req.headers['x-nome'] ?? 'arquivo')).replace(/[\u0000-\u001f]/g, '').slice(0, 120) || name; } catch { /* nome estranho */ }
         const fit = new URL(req.url ?? '/', 'http://x').searchParams.get('ajuste') === 'inteiro' ? 'inteiro' : 'cortar';
-        const file: InboxFile = { data, name, type: String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase(), fit };
+        const params = new URL(req.url ?? '/', 'http://x').searchParams;
+        const target = options.panel ? params.get('destino') ?? undefined : undefined;
+        if (target && (!samePage(req.headers, options.port) || !selfOrigins(options.port).includes(req.headers.origin ?? ''))) throw new InboxError('Origem inválida.', 403);
+        const file: InboxFile = { data, name, target, withoutSound: !!options.panel && params.get('som') === 'off', type: String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase(), fit };
         result = await inOrder(() => options.handleFile(file));
       }
       reply(200, { ok: true, comSom: result.withSound, para: result.to, ...(result.notice ? { aviso: result.notice } : {}) });

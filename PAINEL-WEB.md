@@ -1,0 +1,3 @@
+# Painel web local
+
+Node 22.12+, FFmpeg e FFprobe disponíveis no PATH. Execute `npm ci`, `npm run check`, `npm run web` e abra http://localhost:3998. Vincule pelo QR em http://localhost:3999 se necessário. Não execute duas instâncias com a mesma sessão. O painel só escuta no loopback, não exponha à internet. Atualização automática desativada no modo web para preservar o fork. Estatísticas e pausa em memória; grupos usam a persistência original. Nenhuma API paga. Envio manual somente para destinatários que esperam receber as mensagens. Integração não oficial: pode desconectar ou sofrer restrições. Os testes reais de WhatsApp precisam ser feitos no computador do operador.

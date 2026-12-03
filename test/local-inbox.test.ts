@@ -139,3 +139,33 @@ test('entrada local: som de fora vira Ogg/Opus mono 48 kHz, cortado em 30 s', as
   assert.ok(Math.abs(durationMs - 2000) < 100, `duração ${durationMs}`);
   await assert.rejects(normalizeStickerAudio(Buffer.from('não é áudio')));
 });
+
+test('painel simplificado: status e envio individual, sem rotas administrativas antigas', async () => {
+  const port = await freePort();
+  const seen: InboxFile[] = [];
+  const server = startLocalInbox({
+    port, token: 'senha-de-teste-123456789012', online: () => true, maxFileBytes: 1024,
+    panelPage: '<h1>Crie sua figurinha</h1>',
+    panel: async () => ({ online: true }),
+    handle: async () => ({ withSound: false, to: '1234' }),
+    handleFile: async file => { seen.push(file); return { withSound: !file.withoutSound, to: '1234' }; },
+  });
+  await new Promise(resolve => server.once('listening', resolve));
+  const url = `http://127.0.0.1:${port}`;
+  const headers = { origin: url, 'content-type': 'application/json' };
+  try {
+    assert.equal((await fetch(url + '/painel/status', { headers })).status, 200);
+    for (const path of ['/painel/mensagem', '/painel/grupos', '/painel/grupo', '/painel/pausa']) {
+      assert.equal((await fetch(url + path, { headers })).status, 404);
+      assert.equal((await fetch(url + path, { method: 'POST', headers, body: '{}' })).status, 404);
+    }
+    const upload = (destino: string) => fetch(url + '/arquivo?som=off&destino=' + encodeURIComponent(destino), {
+      method: 'POST', headers: { origin: url, 'content-type': 'video/mp4' }, body: Buffer.from('teste'),
+    });
+    assert.equal((await upload('12345@g.us')).status, 400);
+    assert.equal(seen.length, 0);
+    assert.equal((await upload('5519999999999')).status, 200);
+    assert.equal(seen[0]?.target, '5519999999999');
+    assert.equal(seen[0]?.withoutSound, true);
+  } finally { server.close(); }
+});

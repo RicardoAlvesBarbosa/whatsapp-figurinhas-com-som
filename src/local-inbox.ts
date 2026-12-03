@@ -176,12 +176,9 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
     try {
       if (options.panel && path.startsWith('/painel/')) {
         if (!samePage(req.headers, options.port)) throw new InboxError('Acesso apenas pelo painel local.', 403);
-        const readOnly = path === '/painel/status' || path === '/painel/grupos';
-        if (req.method !== (readOnly ? 'GET' : 'POST')) throw new InboxError('Método inválido.', 405);
-        if (!readOnly && !selfOrigins(options.port).includes(req.headers.origin ?? '')) throw new InboxError('Origem inválida.', 403);
-        let body: unknown = null;
-        if (!readOnly) { try { body = JSON.parse((await readBody(req, 16384)).toString('utf8')); } catch { throw new InboxError('JSON inválido.'); } }
-        reply(200, { ok: true, ...await options.panel(path, body) }); return;
+        if (path !== '/painel/status') throw new InboxError('Rota inexistente.', 404);
+        if (req.method !== 'GET') throw new InboxError('Método inválido.', 405);
+        reply(200, { ok: true, ...await options.panel(path, null) }); return;
       }
       if (req.method !== 'POST' || (path !== '/figurinha' && path !== '/arquivo')) throw new InboxError('Use POST /figurinha ou POST /arquivo.', 404);
       if (!options.online()) throw new InboxError('O bot ainda não está conectado ao WhatsApp. Tente de novo em instantes.', 503);
@@ -201,6 +198,7 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
         const params = new URL(req.url ?? '/', 'http://x').searchParams;
         const target = options.panel ? params.get('destino') ?? undefined : undefined;
         if (target && (!samePage(req.headers, options.port) || !selfOrigins(options.port).includes(req.headers.origin ?? ''))) throw new InboxError('Origem inválida.', 403);
+        if (target !== undefined && target !== 'self' && !/^\d{8,15}$/.test(target)) throw new InboxError('Informe um número de WhatsApp com DDI e DDD.');
         const file: InboxFile = { data, name, target, withoutSound: !!options.panel && params.get('som') === 'off', type: String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase(), fit };
         result = await inOrder(() => options.handleFile(file));
       }

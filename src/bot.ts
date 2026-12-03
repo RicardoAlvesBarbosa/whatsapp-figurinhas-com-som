@@ -51,7 +51,6 @@ const QR_PORT = Number(process.env.QR_PORT || 3999);
 /** Entrada local (extensão do navegador ou script neste computador manda figurinha pronta para o dono). Desligada por padrão. */
 const WEB_PANEL = process.env.WEB_PANEL === 'true';
 const LOCAL_INBOX = WEB_PANEL || process.env.LOCAL_INBOX === 'true';
-let panelPaused = false;
 const LOCAL_INBOX_PORT = Number(process.env.LOCAL_INBOX_PORT || 3998);
 const numberList = (value: string | undefined) => (value ?? '').split(/[,;\s]+/).filter(n => /\d/.test(n));
 /** Números (DDI+DDD+número, só dígitos) que podem usar o bot. Vazio = qualquer pessoa. */
@@ -939,7 +938,6 @@ function logArrival(type: string, message: WAMessage): void {
 }
 
 async function onMessage(message: WAMessage): Promise<void> {
-  if (panelPaused) return;
   if (!message.message || message.key.remoteJid === 'status@broadcast') return;
   const sentAt = Number(message.messageTimestamp ?? 0) * 1000;
   // Ao voltar de uma queda, responde o que chegou nas últimas horas (MAX_MESSAGE_AGE_MINUTES); o resto é velho demais.
@@ -1773,42 +1771,14 @@ async function sendInboxMoving(file: InboxFile): Promise<InboxResult> {
 async function panelTarget(target: string): Promise<string> {
   if (!online) throw new InboxError('WhatsApp desconectado.', 503);
   if (target === 'self') return jidNormalizedUser(socket.user?.id ?? '');
-  if (/^[0-9-]+@g\.us$/.test(target)) {
-    const meta = await groupMetadata(target);
-    if (!meta) throw new InboxError('Grupo indisponível.');
-    return target;
-  }
-  if (!/^\d{8,15}$/.test(target)) throw new InboxError('Informe o telefone com DDI ou selecione um grupo.');
+  if (!/^\d{8,15}$/.test(target)) throw new InboxError('Informe o telefone com DDI e DDD.');
   const found = (await socket.onWhatsApp(target))?.find(x => x.exists);
   if (!found) throw new InboxError('Número não encontrado no WhatsApp.');
   return found.jid;
 }
 
-async function panelAction(path: string, raw: unknown): Promise<object> {
-  const body = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
-  if (path === '/painel/status') return { online, paused: panelPaused, stickers: stats.stickers, failures: stats.failures, running: queue.runningCount, waiting: queue.waitingCount, qrPort: QR_PORT, since: stats.since };
-  if (path === '/painel/pausa') {
-    if (typeof body.paused !== 'boolean') throw new InboxError('Estado inválido.');
-    panelPaused = body.paused;
-    return { paused: panelPaused };
-  }
-  if (!online) throw new InboxError('WhatsApp desconectado.', 503);
-  if (path === '/painel/grupos') {
-    return { groups: (await allGroups()).map(g => ({ id: g.id, name: g.subject, state: groups.get(g.id).state })) };
-  }
-  if (path === '/painel/grupo') {
-    if (typeof body.id !== 'string' || !isGroupJid(body.id) || !['ativo','silenciado'].includes(String(body.state))) throw new InboxError('Grupo ou estado inválido.');
-    await panelTarget(body.id);
-    groups.update(body.id, { state: body.state as GroupConfig['state'] });
-    return {};
-  }
-  if (path === '/painel/mensagem') {
-    if (typeof body.target !== 'string' || typeof body.text !== 'string' || !body.text.trim() || body.text.length > 4000) throw new InboxError('Mensagem inválida (até 4000 caracteres).');
-    const to = await panelTarget(body.target);
-    const sent = await send(to, { text: body.text });
-    if (!sent) throw new InboxError('Envio não confirmado.', 502);
-    return {};
-  }
+async function panelAction(path: string): Promise<object> {
+  if (path === '/painel/status') return { online, qrPort: QR_PORT };
   throw new InboxError('Rota inexistente.', 404);
 }
 

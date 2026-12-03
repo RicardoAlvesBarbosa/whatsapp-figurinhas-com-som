@@ -143,8 +143,9 @@ test('entrada local: som de fora vira Ogg/Opus mono 48 kHz, cortado em 30 s', as
 test('painel simplificado: status e envio individual, sem rotas administrativas antigas', async () => {
   const port = await freePort();
   const seen: InboxFile[] = [];
+  let now = 1000;
   const server = startLocalInbox({
-    port, token: 'senha-de-teste-123456789012', online: () => true, maxFileBytes: 1024,
+    port, token: 'senha-de-teste-123456789012', online: () => true, maxFileBytes: 1024, clock: () => now,
     panelPage: '<h1>Crie sua figurinha</h1>',
     panel: async () => ({ online: true }),
     handle: async () => ({ withSound: false, to: '1234' }),
@@ -160,7 +161,7 @@ test('painel simplificado: status e envio individual, sem rotas administrativas 
       assert.equal((await fetch(url + path, { method: 'POST', headers, body: '{}' })).status, 404);
     }
     const upload = (destino: string, creator = 'João', extra = '') => fetch(url + '/arquivo?som=off&destino=' + encodeURIComponent(destino) + extra, {
-      method: 'POST', headers: { origin: url, 'content-type': 'video/mp4', 'x-criador': encodeURIComponent(creator) }, body: Buffer.from('teste'),
+      method: 'POST', headers: { origin: url, 'content-type': 'video/mp4', 'x-criador': encodeURIComponent(creator), 'x-autorizado': '1' }, body: Buffer.from('teste'),
     });
     assert.equal((await upload('12345@g.us')).status, 400);
     assert.equal((await upload('self')).status, 400);
@@ -169,7 +170,16 @@ test('painel simplificado: status e envio individual, sem rotas administrativas 
     assert.equal((await upload('5519999999999', 'João', '&corte=custom&inicio=10&fim=5')).status, 400);
     assert.equal((await upload('5519999999999', 'João', '&corte=custom&inicio=0&fim=11')).status, 400);
     assert.equal(seen.length, 0);
-    assert.equal((await upload('5519999999999')).status, 200);
+    const first = await upload('5519999999999');
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).cooldown, 120);
+    const limited = await upload('5519999999999');
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get('retry-after'), '120');
+    assert.equal((await upload('551999999999')).status, 429);
+    now += 119_000;
+    assert.equal((await upload('5519999999999')).headers.get('retry-after'), '1');
+    now += 1000;
     assert.equal(seen[0]?.target, '5519999999999');
     assert.equal(seen[0]?.creator, 'João');
     assert.equal(seen[0]?.withoutSound, true);
@@ -179,6 +189,10 @@ test('painel simplificado: status e envio individual, sem rotas administrativas 
     assert.equal(seen[1]?.startSeconds, 12);
     assert.equal(seen[1]?.maxSeconds, 6.5);
     assert.equal(seen[1]?.customClip, true);
+    assert.equal((await upload('5519888888888')).status, 200, 'outro número pode gerar independentemente');
+    const noConsent = await fetch(url + '/arquivo?destino=5519777777777', { method: 'POST', headers: { origin: url, 'x-criador': 'Joao' }, body: 'teste' });
+    assert.equal(noConsent.status, 400);
+    assert.equal(seen.length, 3);
   } finally { server.close(); }
 });
 
@@ -189,4 +203,20 @@ test('painel: seis reservas publicitárias locais e nenhum script AdSense ativo'
   assert.match(PANEL_PAGE, /get\('anuncios'\)==='1'/);
   assert.doesNotMatch(PANEL_PAGE, /pagead2\.googlesyndication\.com|adsbygoogle|ca-pub-/i);
   assert.match(PANEL_PAGE, /id="consent" required/);
+});
+
+test('cooldown: uma solicitação simultânea por número e expiração após dois minutos', async () => {
+  const { WebCooldown } = await import('../src/local-inbox.js');
+  let now = 1000;
+  const gate = new WebCooldown(() => now);
+  const end = gate.begin('5519999999999');
+  assert.throws(() => gate.begin('551999999999'), /processamento/);
+  end(); // erro de conversão, sem complete: pode tentar novamente
+  const next = gate.begin('5519999999999');
+  now += 50_000;
+  gate.complete('5519999999999'); next();
+  now += 119_999;
+  assert.throws(() => gate.begin('5519999999999'), /dois minutos/);
+  now++;
+  gate.begin('5519999999999')();
 });

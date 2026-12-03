@@ -13,7 +13,7 @@
  * POST /figurinha   · JSON { webp: base64, audio?: base64, pacote?, autor? }  (figurinha pronta)
  * POST /arquivo     · corpo = o arquivo (foto, GIF, vídeo, webp), cabeçalho x-nome; ?ajuste=inteiro|cortar
  */
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
@@ -28,11 +28,39 @@ export type InboxFileHandler = (file: InboxFile) => Promise<InboxResult>;
 
 /** Erro com mensagem para mostrar a quem chamou (vira { ok: false, erro }). */
 export class InboxError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); }
+  constructor(message: string, readonly status = 400, readonly retryAfter?: number) { super(message); }
 }
 
 /** Maior JSON aceito em /figurinha: até 1 MB de figurinha + o som, em base64 (+33%). */
 export const MAX_BODY_BYTES = 4 * 1024 * 1024;
+export const WEB_COOLDOWN_SECONDS = 120;
+const MAX_WEB_IN_FLIGHT = 5;
+
+/** Normaliza variantes brasileiras com/sem o nono dígito, conservando o DDI. */
+function cooldownNumber(phone: string): string {
+  if (/^55\d{2}9\d{8}$/.test(phone)) return phone.slice(0, 4) + phone.slice(5);
+  return phone;
+}
+
+/** Limite por destinatário, sem guardar o número em texto aberto. Expira em memória. */
+export class WebCooldown {
+  private readonly pending = new Set<string>();
+  private readonly until = new Map<string, number>();
+  private readonly secret = randomBytes(32);
+  constructor(private readonly clock = Date.now) {}
+  private key(phone: string): string { return createHmac('sha256', this.secret).update(cooldownNumber(phone)).digest('hex'); }
+  begin(phone: string): () => void {
+    const key = this.key(phone), now = this.clock();
+    for (const [id, expires] of this.until) if (expires <= now) this.until.delete(id);
+    if (this.pending.has(key)) throw new InboxError('Já existe uma figurinha em processamento para este número.', 429, 5);
+    const remaining = Math.ceil(((this.until.get(key) ?? 0) - now) / 1000);
+    if (remaining > 0) throw new InboxError('Aguarde dois minutos entre figurinhas.', 429, remaining);
+    if (this.pending.size >= MAX_WEB_IN_FLIGHT) throw new InboxError('Fila cheia. Tente novamente em instantes.', 429, 5);
+    this.pending.add(key);
+    return () => { this.pending.delete(key); };
+  }
+  complete(phone: string): void { this.until.set(this.key(phone), this.clock() + WEB_COOLDOWN_SECONDS * 1000); }
+}
 
 /** Senha da entrada local: criada na primeira vez e guardada em dados/entrada-local.token. */
 export function loadOrCreateToken(dir: string): string {
@@ -130,12 +158,15 @@ export type LocalInboxOptions = {
   onError?: (error: unknown) => void;
   panelPage?: string;
   panel?: (path: string, body: unknown) => Promise<object>;
+  /** Relógio injetável para testes de limite, sem espera real. */
+  clock?: () => number;
 };
 
 /** Liga a entrada local. Um pedido por vez (as figurinhas saem na ordem em que chegaram). */
 export function startLocalInbox(options: LocalInboxOptions): Server {
   let chain: Promise<unknown> = Promise.resolve();
   let queued = 0;
+  const cooldown = new WebCooldown(options.clock);
   const inOrder = <T>(work: () => Promise<T>): Promise<T> => {
     if (queued >= 5) throw new InboxError('Fila local cheia. Tente novamente.', 429);
     queued++;
@@ -152,8 +183,8 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
       'access-control-allow-private-network': 'true',
       vary: 'origin',
     } : {};
-    const reply = (status: number, body: object) => {
-      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...cors });
+    const reply = (status: number, body: object, retryAfter?: number) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...(retryAfter === undefined ? {} : { 'retry-after': String(retryAfter) }), ...cors });
       res.end(JSON.stringify(body));
     };
     if (checkCaller(req.headers, options.port)) { reply(403, { ok: false, erro: 'Só este computador pode usar a entrada local.' }); return; }
@@ -174,6 +205,7 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
       return;
     }
     if (req.method === 'GET' && path === '/estado') { reply(200, { ok: true, online: options.online() }); return; }
+    let release: (() => void) | undefined;
     try {
       if (options.panel && path.startsWith('/painel/')) {
         if (!samePage(req.headers, options.port)) throw new InboxError('Acesso apenas pelo painel local.', 403);
@@ -192,8 +224,6 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
         const sticker = parseInboxBody(json);
         result = await inOrder(() => options.handle(sticker));
       } else {
-        const data = await readBody(req, options.maxFileBytes);
-        if (!data.length) throw new InboxError('O arquivo veio vazio.');
         let name = 'arquivo';
         try { name = decodeURIComponent(String(req.headers['x-nome'] ?? 'arquivo')).replace(/[\u0000-\u001f]/g, '').slice(0, 120) || name; } catch { /* nome estranho */ }
         const fit = new URL(req.url ?? '/', 'http://x').searchParams.get('ajuste') === 'inteiro' ? 'inteiro' : 'cortar';
@@ -204,6 +234,7 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
         if (options.panel) {
           if (!samePage(req.headers, options.port) || !selfOrigins(options.port).includes(req.headers.origin ?? '')) throw new InboxError('Origem inválida.', 403);
           if (!target || !/^\d{8,15}$/.test(target)) throw new InboxError('Informe um número de WhatsApp com DDI e DDD.');
+          if (req.headers['x-autorizado'] !== '1') throw new InboxError('Confirme a autorização do destinatário.');
           try { creator = decodeURIComponent(String(req.headers['x-criador'] ?? '')).replace(/[\u0000-\u001f\u007f]/g, '').trim(); } catch { throw new InboxError('Nome inválido.'); }
           if (!creator || creator.length > 50) throw new InboxError('Informe seu nome (até 50 caracteres).');
           const cut = params.get('corte') ?? 'first';
@@ -217,16 +248,23 @@ export function startLocalInbox(options: LocalInboxOptions): Server {
             startSeconds = a; maxSeconds = Math.min(limit, Math.max(0.2, duration)); customClip = true;
           } else throw new InboxError('Opção de corte inválida.');
         }
+        if (options.panel && target) release = cooldown.begin(target);
+        const data = await readBody(req, options.maxFileBytes);
+        if (!data.length) throw new InboxError('O arquivo veio vazio.');
         const file: InboxFile = { data, name, target, withoutSound, creator, startSeconds, maxSeconds, customClip, type: String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase(), fit };
         result = await inOrder(() => options.handleFile(file));
+        if (options.panel && target) cooldown.complete(target);
       }
-      reply(200, { ok: true, comSom: result.withSound, para: result.to, ...(result.notice ? { aviso: result.notice } : {}) });
+      reply(200, { ok: true, comSom: result.withSound, para: result.to, ...(options.panel ? { cooldown: WEB_COOLDOWN_SECONDS } : {}), ...(result.notice ? { aviso: result.notice } : {}) });
     } catch (error) {
-      if (error instanceof InboxError) { reply(error.status, { ok: false, erro: error.message }); return; }
+      req.resume();
+      if (error instanceof InboxError) { reply(error.status, { ok: false, erro: error.message, ...(error.retryAfter === undefined ? {} : { retryAfter: error.retryAfter }) }, error.retryAfter); return; }
       options.onError?.(error);
-      reply(500, { ok: false, erro: error instanceof Error ? error.message : 'Falha ao mandar a figurinha.' });
-    }
+      reply(500, { ok: false, erro: options.panel ? 'Não foi possível gerar ou enviar a figurinha. Tente novamente.' : error instanceof Error ? error.message : 'Falha ao mandar a figurinha.' });
+    } finally { release?.(); }
   });
+  server.requestTimeout = 60_000;
+  server.headersTimeout = 15_000;
   server.listen(options.port, '127.0.0.1');
   return server;
 }
